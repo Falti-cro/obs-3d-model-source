@@ -1,6 +1,6 @@
 #define MyAppName "3D Model"
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.0"
+  #error MyAppVersion must be supplied by the build workflow
 #endif
 
 [Setup]

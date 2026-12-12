@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.20)
 project(obs-3d-model-source LANGUAGES CXX)
 
-set(PLUGIN_BUILD_VERSION "0.2.0" CACHE STRING "Plugin version")
+set(PLUGIN_BUILD_VERSION "" CACHE STRING "Plugin version supplied by the build workflow")
+if(PLUGIN_BUILD_VERSION STREQUAL "")
+  message(FATAL_ERROR "PLUGIN_BUILD_VERSION must be supplied by the build workflow.")
+endif()
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

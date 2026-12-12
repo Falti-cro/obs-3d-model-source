@@ -832,13 +832,6 @@ protected:
         if (watched != obsQtDisplay_ || !obsQtDisplay_ || !source_ || !source_->source)
             return QObject::eventFilter(watched, event);
 
-        // Log the actual OBSQTDisplay widget dimensions after every resize.
-        if (event->type() == QEvent::Resize) {
-            blog(LOG_INFO,
-                 "[3D Model] OBSQTDisplay resized: width=%d height=%d",
-                 obsQtDisplay_->width(), obsQtDisplay_->height());
-        }
-
         if (event->type() == QEvent::MouseButtonPress) {
             auto *mouse = static_cast<QMouseEvent *>(event);
             // The gizmo owns its entire rectangular area, including transparent
@@ -856,12 +849,9 @@ protected:
             const QPointF localPosition = mouse->position();
 
             active_button_ = mouse->button();
-            drag_start_position_ = localPosition;
             last_widget_position_ = localPosition;
             last_image_position_ = mapToImageCoordinates(localPosition);
-            processed_widget_delta_ = QPointF();
-            drag_start_yaw_ = source_->camera_orbit_y;
-            drag_yaw_ = drag_start_yaw_;
+            drag_yaw_ = source_->camera_orbit_y;
             drag_pitch_ = source_->camera_orbit_x;
 
             const int displayWidth = std::max(1, obsQtDisplay_->width());
@@ -870,13 +860,6 @@ protected:
                 180.0 / (0.45 * displayWidth);
             const double pitchDegreesPerDisplayPixel =
                 85.0 / (0.375 * displayHeight);
-            blog(LOG_INFO,
-                 "[3D Model] Mouse DOWN: button=%d start=(%.1f, %.1f) "
-                 "OBSQTDisplay=%dx%d yaw=%.6f deg/pixel pitch=%.6f deg/pixel",
-                 static_cast<int>(mouse->button()),
-                 localPosition.x(), localPosition.y(),
-                 displayWidth, displayHeight,
-                 yawDegreesPerDisplayPixel, pitchDegreesPerDisplayPixel);
 
             begin_slider_edit(source_->source_name);
             obsQtDisplay_->grabMouse();
@@ -941,14 +924,6 @@ protected:
                 // values for every mouse event can discard intermediate motion.
                 drag_pitch_ = pitch;
                 drag_yaw_ = yaw;
-                processed_widget_delta_ += widgetDelta;
-                blog(LOG_INFO,
-                     "[3D Model] Mouse MOVE: step=(%.1f, %.1f) "
-                     "processed=(%.1f, %.1f) pitchBefore=%.3f pitchTarget=%.3f "
-                     "yawDelta=%.3f yawBefore=%.3f yawTarget=%.3f",
-                     widgetDelta.x(), widgetDelta.y(),
-                     processed_widget_delta_.x(), processed_widget_delta_.y(),
-                     pitchBefore, pitch, yawDelta, yawBefore, yaw);
 
                 applyValues({{"camera_orbit_x", pitch},
                              {"camera_orbit_y", yaw}});
@@ -969,22 +944,6 @@ protected:
         if (event->type() == QEvent::MouseButtonRelease) {
             auto *mouse = static_cast<QMouseEvent *>(event);
             if (mouse->button() == active_button_) {
-                const QPointF endPosition = mouse->position();
-                const QPointF totalDelta = endPosition - drag_start_position_;
-                const double expectedYawDelta =
-                    -processed_widget_delta_.x() *
-                    (180.0 / (0.45 * std::max(1, obsQtDisplay_->width())));
-                blog(LOG_INFO,
-                     "[3D Model] Mouse UP: button=%d end=(%.1f, %.1f) "
-                     "totalDelta=(%.1f, %.1f) processedDelta=(%.1f, %.1f) "
-                     "startYaw=%.3f finalYaw=%.3f expectedFromMoves=%.3f",
-                     static_cast<int>(mouse->button()),
-                     endPosition.x(), endPosition.y(),
-                     totalDelta.x(), totalDelta.y(),
-                     processed_widget_delta_.x(), processed_widget_delta_.y(),
-                     drag_start_yaw_,
-                     static_cast<double>(source_->camera_orbit_y),
-                     expectedYawDelta);
                 finishInteraction();
                 return true;
             }
@@ -1173,9 +1132,6 @@ private:
     ModelSource *source_ = nullptr;
     QPointer<QWidget> obsQtDisplay_;
     Qt::MouseButton active_button_ = Qt::NoButton;
-    QPointF drag_start_position_;
-    QPointF processed_widget_delta_;
-    double drag_start_yaw_ = 0.0;
     double drag_yaw_ = 0.0;
     double drag_pitch_ = 0.0;
     QPointF last_widget_position_;
