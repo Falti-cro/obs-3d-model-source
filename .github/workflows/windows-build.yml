@@ -3,7 +3,6 @@ name: 3D Model - Windows x64 (OBS 28.1.2)
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
   workflow_dispatch:
     inputs:
@@ -11,6 +10,9 @@ on:
         description: 'Optional release version (for example 1.0.0)'
         required: false
         type: string
+
+permissions:
+  contents: write
 
 concurrency:
   group: obs28-3d-model-${{ github.ref }}
@@ -147,3 +149,16 @@ jobs:
           name: 3D-Model-Setup-v${{ env.PLUGIN_BUILD_VERSION }}
           path: installer-output/3D-Model-Setup-v${{ env.PLUGIN_BUILD_VERSION }}.exe
           if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.PLUGIN_BUILD_VERSION }}
+          name: 3D Model v${{ env.PLUGIN_BUILD_VERSION }}
+          target_commitish: ${{ github.sha }}
+          files: |
+            OBS-3D-Model-Source-v${{ env.PLUGIN_BUILD_VERSION }}.zip
+            installer-output/3D-Model-Setup-v${{ env.PLUGIN_BUILD_VERSION }}.exe
+          overwrite_files: true
+          make_latest: true
