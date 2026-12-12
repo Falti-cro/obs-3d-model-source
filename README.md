@@ -24,7 +24,7 @@ A native Windows x64 OBS Studio source for rendering Wavefront OBJ models.
 
 ## Installation
 
-Download either package from the latest [GitHub Actions build](https://github.com/Falti-cro/obs-3d-model-source/actions):
+Download either package from the [latest release](https://github.com/Falti-cro/obs-3d-model-source/releases):
 
 - **OBS-3D-Model-Source-vX.Y.Z.zip** — portable OBS plugin package.
 - **3D-Model-Setup-vX.Y.Z.exe** — Windows installer.
