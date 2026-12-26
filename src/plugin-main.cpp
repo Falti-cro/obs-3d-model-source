@@ -850,9 +850,19 @@ protected:
 
             active_button_ = mouse->button();
             last_widget_position_ = localPosition;
-            last_image_position_ = mapToImageCoordinates(localPosition);
             drag_yaw_ = source_->camera_orbit_y;
             drag_pitch_ = source_->camera_orbit_x;
+            if (active_button_ == Qt::RightButton || active_button_ == Qt::MiddleButton) {
+                // Start from the latest requested pan, not from the render
+                // thread's potentially still pending source update.
+                drag_pan_x_ = source_->camera_pan_x;
+                drag_pan_y_ = source_->camera_pan_y;
+                if (obs_data_t *settings = obs_source_get_settings(source_->source)) {
+                    drag_pan_x_ = obs_data_get_double(settings, "camera_pan_x");
+                    drag_pan_y_ = obs_data_get_double(settings, "camera_pan_y");
+                    obs_data_release(settings);
+                }
+            }
 
             const int displayWidth = std::max(1, obsQtDisplay_->width());
             const int displayHeight = std::max(1, obsQtDisplay_->height());
@@ -868,13 +878,14 @@ protected:
 
         if (event->type() == QEvent::MouseMove) {
             auto *mouse = static_cast<QMouseEvent *>(event);
-            if (isInsideLightGizmo(mouse->globalPosition())) {
-                // If a camera drag began outside and crosses the gizmo, pause
-                // camera movement inside it and reset the delta origin. This
-                // prevents both unintended model motion and a jump on exit.
+            const bool panning = active_button_ == Qt::RightButton ||
+                                 active_button_ == Qt::MiddleButton;
+            if (!panning && isInsideLightGizmo(mouse->globalPosition())) {
+                // Preserve the existing gizmo/orbit interaction. A pan that
+                // began outside the gizmo owns the mouse until release, so
+                // crossing the gizmo cannot swallow part of the pan.
                 if (active_button_ != Qt::NoButton) {
                     last_widget_position_ = mouse->position();
-                    last_image_position_ = mapToImageCoordinates(mouse->position());
                 }
                 return true;
             }
@@ -884,14 +895,15 @@ protected:
             // model's rendered size and the source render-target resolution
             // must not change the number of degrees per mouse pixel.
             const QPointF currentWidgetPosition = mouse->position();
-            const QPointF widgetDelta = currentWidgetPosition - last_widget_position_;
+            const QPointF previousWidgetPosition = last_widget_position_;
+            const QPointF widgetDelta = currentWidgetPosition - previousWidgetPosition;
             last_widget_position_ = currentWidgetPosition;
 
-            // Pan remains expressed in model-image pixels.
-            const QPointF currentImagePosition =
-                mapToImageCoordinates(currentWidgetPosition);
-            const QPointF imageDelta = currentImagePosition - last_image_position_;
-            last_image_position_ = currentImagePosition;
+            // Convert both points with the same current aspect-fit image
+            // rectangle. This compensates for preview scaling/letterboxing
+            // without treating a change of preview size as mouse movement.
+            const QPointF imageDelta = mapToImageCoordinates(currentWidgetPosition) -
+                                       mapToImageCoordinates(previousWidgetPosition);
 
             if (qFuzzyIsNull(widgetDelta.x()) && qFuzzyIsNull(widgetDelta.y()))
                 return true;
@@ -929,14 +941,16 @@ protected:
                              {"camera_orbit_y", yaw}});
             } else if (active_button_ == Qt::RightButton ||
                        active_button_ == Qt::MiddleButton) {
-                // Pan values are expressed directly in model-image pixels.
-                const double panX = std::clamp(
-                    static_cast<double>(source_->camera_pan_x) + imageDelta.x(),
-                    -imageWidth, imageWidth);
-                const double panY = std::clamp(
-                    static_cast<double>(source_->camera_pan_y) + imageDelta.y(),
-                    -imageHeight, imageHeight);
-                applyValues({{"camera_pan_x", panX}, {"camera_pan_y", panY}});
+                // Accumulate every mouse event locally, just as the orbit
+                // gesture does. Reading the render-thread cache at each event
+                // drops deltas when OBS coalesces asynchronous source updates.
+                // Pan is added after projection in the shader, so no extra
+                // zoom, FOV or perspective multiplier is needed.
+                drag_pan_x_ = std::clamp(drag_pan_x_ + imageDelta.x(),
+                                         -imageWidth, imageWidth);
+                drag_pan_y_ = std::clamp(drag_pan_y_ + imageDelta.y(),
+                                         -imageHeight, imageHeight);
+                applyValues({{"camera_pan_x", drag_pan_x_}, {"camera_pan_y", drag_pan_y_}});
             }
             return true;
         }
@@ -1134,8 +1148,9 @@ private:
     Qt::MouseButton active_button_ = Qt::NoButton;
     double drag_yaw_ = 0.0;
     double drag_pitch_ = 0.0;
+    double drag_pan_x_ = 0.0;
+    double drag_pan_y_ = 0.0;
     QPointF last_widget_position_;
-    QPointF last_image_position_;
 };
 
 class PropertiesVisibilityTracker final : public QObject {
