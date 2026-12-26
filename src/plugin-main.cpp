@@ -850,9 +850,19 @@ protected:
 
             active_button_ = mouse->button();
             last_widget_position_ = localPosition;
-            last_image_position_ = mapToImageCoordinates(localPosition);
             drag_yaw_ = source_->camera_orbit_y;
             drag_pitch_ = source_->camera_orbit_x;
+            if (active_button_ == Qt::RightButton || active_button_ == Qt::MiddleButton) {
+                // Start from the latest requested pan, not from the render
+                // thread's potentially still pending source update.
+                drag_pan_x_ = source_->camera_pan_x;
+                drag_pan_y_ = source_->camera_pan_y;
+                if (obs_data_t *settings = obs_source_get_settings(source_->source)) {
+                    drag_pan_x_ = obs_data_get_double(settings, "camera_pan_x");
+                    drag_pan_y_ = obs_data_get_double(settings, "camera_pan_y");
+                    obs_data_release(settings);
+                }
+            }
 
             const int displayWidth = std::max(1, obsQtDisplay_->width());
             const int displayHeight = std::max(1, obsQtDisplay_->height());
@@ -868,13 +878,14 @@ protected:
 
         if (event->type() == QEvent::MouseMove) {
             auto *mouse = static_cast<QMouseEvent *>(event);
-            if (isInsideLightGizmo(mouse->globalPosition())) {
-                // If a camera drag began outside and crosses the gizmo, pause
-                // camera movement inside it and reset the delta origin. This
-                // prevents both unintended model motion and a jump on exit.
+            const bool panning = active_button_ == Qt::RightButton ||
+                                 active_button_ == Qt::MiddleButton;
+            if (!panning && isInsideLightGizmo(mouse->globalPosition())) {
+                // Preserve the existing gizmo/orbit interaction. A pan that
+                // began outside the gizmo owns the mouse until release, so
+                // crossing the gizmo cannot swallow part of the pan.
                 if (active_button_ != Qt::NoButton) {
                     last_widget_position_ = mouse->position();
-                    last_image_position_ = mapToImageCoordinates(mouse->position());
                 }
                 return true;
             }
@@ -884,14 +895,15 @@ protected:
             // model's rendered size and the source render-target resolution
             // must not change the number of degrees per mouse pixel.
             const QPointF currentWidgetPosition = mouse->position();
-            const QPointF widgetDelta = currentWidgetPosition - last_widget_position_;
+            const QPointF previousWidgetPosition = last_widget_position_;
+            const QPointF widgetDelta = currentWidgetPosition - previousWidgetPosition;
             last_widget_position_ = currentWidgetPosition;
 
-            // Pan remains expressed in model-image pixels.
-            const QPointF currentImagePosition =
-                mapToImageCoordinates(currentWidgetPosition);
-            const QPointF imageDelta = currentImagePosition - last_image_position_;
-            last_image_position_ = currentImagePosition;
+            // Convert both points with the same current aspect-fit image
+            // rectangle. This compensates for preview scaling/letterboxing
+            // without treating a change of preview size as mouse movement.
+            const QPointF imageDelta = mapToImageCoordinates(currentWidgetPosition) -
+                                       mapToImageCoordinates(previousWidgetPosition);
 
             if (qFuzzyIsNull(widgetDelta.x()) && qFuzzyIsNull(widgetDelta.y()))
                 return true;
@@ -929,14 +941,16 @@ protected:
                              {"camera_orbit_y", yaw}});
             } else if (active_button_ == Qt::RightButton ||
                        active_button_ == Qt::MiddleButton) {
-                // Pan values are expressed directly in model-image pixels.
-                const double panX = std::clamp(
-                    static_cast<double>(source_->camera_pan_x) + imageDelta.x(),
-                    -imageWidth, imageWidth);
-                const double panY = std::clamp(
-                    static_cast<double>(source_->camera_pan_y) + imageDelta.y(),
-                    -imageHeight, imageHeight);
-                applyValues({{"camera_pan_x", panX}, {"camera_pan_y", panY}});
+                // Accumulate every mouse event locally, just as the orbit
+                // gesture does. Reading the render-thread cache at each event
+                // drops deltas when OBS coalesces asynchronous source updates.
+                // Pan is added after projection in the shader, so no extra
+                // zoom, FOV or perspective multiplier is needed.
+                drag_pan_x_ = std::clamp(drag_pan_x_ + imageDelta.x(),
+                                         -imageWidth, imageWidth);
+                drag_pan_y_ = std::clamp(drag_pan_y_ + imageDelta.y(),
+                                         -imageHeight, imageHeight);
+                applyValues({{"camera_pan_x", drag_pan_x_}, {"camera_pan_y", drag_pan_y_}});
             }
             return true;
         }
@@ -1134,8 +1148,9 @@ private:
     Qt::MouseButton active_button_ = Qt::NoButton;
     double drag_yaw_ = 0.0;
     double drag_pitch_ = 0.0;
+    double drag_pan_x_ = 0.0;
+    double drag_pan_y_ = 0.0;
     QPointF last_widget_position_;
-    QPointF last_image_position_;
 };
 
 class PropertiesVisibilityTracker final : public QObject {
@@ -2023,24 +2038,32 @@ void draw_perspective_guides(ModelSource *data)
     const float focal = (static_cast<float>(data->height) * 0.5f) /
         std::max(std::tan(data->camera_fov * 0.00872664625997f), 0.0001f);
 
-    auto project = [&](const std::array<float, 3> &v, float &x, float &y, float &view_x, float &view_y, float &view_z) {
-        float px = v[0] * 180.0f * data->scale[0];
-        float py = v[1] * 180.0f * data->scale[1];
-        float pz = v[2] * 180.0f * data->scale[2];
-
+    // Match VSModel in model.effect exactly: quaternion, world-up yaw (Y),
+    // orbit pitch (X), then camera tilt (X). Use one transform for guide
+    // anchors and axis directions so the vanishing points follow the model.
+    auto rotate_into_view = [&](float &px, float &py, float &pz) {
         rotate_vector_by_quaternion(px, py, pz, data->orientation);
 
-        float qx = 0.0f, qy = 0.0f, qz = 0.0f;
-        qy = py * coxc - pz * cox;
-        qz = py * cox + pz * coxc;
-        py = qy; pz = qz;
-        qx = px * coyc + pz * coy;
-        qz = -px * coy + pz * coyc;
-        px = qx; pz = qz;
-        qy = py * ct - pz * st;
-        qz = py * st + pz * ct;
-        py = qy - data->camera_height;
-        pz = qz;
+        const float qx = px * coyc + pz * coy;
+        const float qz_yaw = -px * coy + pz * coyc;
+        px = qx; pz = qz_yaw;
+
+        const float qy_pitch = py * coxc - pz * cox;
+        const float qz_pitch = py * cox + pz * coxc;
+        py = qy_pitch; pz = qz_pitch;
+
+        const float qy_tilt = py * ct - pz * st;
+        const float qz_tilt = py * st + pz * ct;
+        py = qy_tilt; pz = qz_tilt;
+    };
+
+    auto project = [&](const std::array<float, 3> &v, float &x, float &y, float &view_x, float &view_y, float &view_z) {
+        float px = v[0] * (180.0f * data->scale[0]);
+        float py = v[1] * (180.0f * data->scale[1]);
+        float pz = v[2] * (180.0f * data->scale[2]);
+
+        rotate_into_view(px, py, pz);
+        py -= data->camera_height;
 
         px *= data->camera_zoom;
         py *= data->camera_zoom;
@@ -2052,25 +2075,14 @@ void draw_perspective_guides(ModelSource *data)
         y = data->height * 0.5f + data->position[1] + data->camera_pan_y + py * perspective;
     };
 
-    // Compute the projected vanishing point from each transformed model axis.
-    // Every selected edge in an axis family is drawn through this exact point.
+    // Directions have no camera translation. The uniform factor 180*zoom
+    // is applied by draw_depth_line; it cancels in the vanishing-point ratio.
     auto transform_direction = [&](int axis) {
         float px = axis == 0 ? data->scale[0] : 0.0f;
         float py = axis == 1 ? data->scale[1] : 0.0f;
         float pz = axis == 2 ? data->scale[2] : 0.0f;
-
-        rotate_vector_by_quaternion(px, py, pz, data->orientation);
-
-        float qx = 0.0f, qy = 0.0f, qz = 0.0f;
-        qy = py * coxc - pz * cox;
-        qz = py * cox + pz * coxc;
-        py = qy; pz = qz;
-        qx = px * coyc + pz * coy;
-        qz = -px * coy + pz * coyc;
-        px = qx; pz = qz;
-        qy = py * ct - pz * st;
-        qz = py * st + pz * ct;
-        return std::array<float, 3>{{px, qy, qz}};
+        rotate_into_view(px, py, pz);
+        return std::array<float, 3>{{px, py, pz}};
     };
 
     const float center_x = data->width * 0.5f + data->position[0] + data->camera_pan_x;
