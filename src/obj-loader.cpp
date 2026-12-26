@@ -16,6 +16,21 @@ namespace obj {
 namespace {
 struct Ref { int p = 0, t = 0, n = 0; };
 
+// Trim only surrounding whitespace. Interior spaces in material names and
+// file paths are significant and must survive the OBJ/MTL round trip.
+void trim_whitespace(std::string &value)
+{
+    constexpr auto whitespace = " \t\r\n\f\v";
+    const auto first = value.find_first_not_of(whitespace);
+    if (first == std::string::npos) {
+        value.clear();
+        return;
+    }
+    value.erase(value.find_last_not_of(whitespace) + 1);
+    value.erase(0, first);
+}
+
+
 bool parse_ref(const std::string &token, Ref &r)
 {
     std::stringstream ss(token);
@@ -95,8 +110,15 @@ std::filesystem::path resolve_texture_path(const std::filesystem::path &mtl_file
 std::string mtl_map_filename(const std::string &value)
 {
     std::istringstream input(value);
-    std::vector<std::string> tokens; std::string token;
-    while (input >> token) tokens.push_back(token);
+    std::vector<std::string> tokens;
+    std::vector<size_t> token_offsets;
+    std::string token;
+    while (input >> std::ws && input.peek() != std::char_traits<char>::eof()) {
+        const auto offset = input.tellg();
+        if (!(input >> token)) break;
+        token_offsets.push_back(static_cast<size_t>(offset));
+        tokens.push_back(token);
+    }
     size_t i = 0;
     auto is_number = [](const std::string &v) { char *end = nullptr; std::strtof(v.c_str(), &end); return !v.empty() && end && *end == '\0'; };
     while (i < tokens.size() && !tokens[i].empty() && tokens[i][0] == '-') {
@@ -107,20 +129,31 @@ std::string mtl_map_filename(const std::string &value)
         else { --i; break; }
     }
     if (i == 0) return value;
-    std::string result; for (; i < tokens.size(); ++i) { if (!result.empty()) result += ' '; result += tokens[i]; }
-    return result.empty() ? value : result;
+    return i < token_offsets.size() ? value.substr(token_offsets[i]) : std::string{};
 }
 
 void load_mtl(const std::filesystem::path &file, Mesh &mesh)
 {
 
     std::error_code ec;
-    const bool exists = std::filesystem::exists(file, ec);
-
-    blog(LOG_WARNING, "[3D Model Source] MTL file not found: %s", file.string().c_str());
+    const auto status = std::filesystem::status(file, ec);
+    if (status.type() == std::filesystem::file_type::not_found) {
+        blog(LOG_WARNING, "[3D Model Source] MTL file not found: %s", file.string().c_str());
+        return;
+    }
+    if (ec) {
+        blog(LOG_WARNING, "[3D Model Source] Cannot access MTL file: %s (%s)",
+             file.string().c_str(), ec.message().c_str());
+        return;
+    }
+    if (!std::filesystem::is_regular_file(status)) {
+        blog(LOG_WARNING, "[3D Model Source] MTL path is not a regular file: %s",
+             file.string().c_str());
+        return;
+    }
     std::ifstream in(file);
     if (!in) {
-        
+        blog(LOG_WARNING, "[3D Model Source] Cannot open MTL file: %s", file.string().c_str());
         return;
     }
 
@@ -138,6 +171,11 @@ void load_mtl(const std::filesystem::path &file, Mesh &mesh)
         if (tag == "newmtl") {
             std::string name;
             std::getline(row >> std::ws, name);
+            trim_whitespace(name);
+            if (name.empty()) {
+                current = nullptr;
+                continue;
+            }
             mesh.materials.push_back({});
             current = &mesh.materials.back();
             current->name = name;
@@ -189,7 +227,9 @@ void load_mtl(const std::filesystem::path &file, Mesh &mesh)
 
         } else if (current && (tag == "map_Kd" || tag == "map_Pm" || tag == "map_Pr" || tag == "norm" || tag == "map_Bump" || tag == "bump")) {
             std::string value; std::getline(row >> std::ws, value);
+            trim_whitespace(value);
             value = mtl_map_filename(value);
+            trim_whitespace(value);
             if (!value.empty()) {
                 const std::string resolved = resolve_texture_path(file, value).string(); ++parsed_maps;
                 if (tag == "map_Kd") current->diffuse_map = resolved;
@@ -204,9 +244,9 @@ void load_mtl(const std::filesystem::path &file, Mesh &mesh)
     }
 
     
-    for (const auto &m : mesh.materials) {
-        
-    }
+    if (in.bad())
+        blog(LOG_WARNING, "[3D Model Source] I/O error while reading MTL file: %s",
+             file.string().c_str());
 
 }
 }
@@ -271,9 +311,13 @@ bool load(const std::string &path, Mesh &mesh, std::string &error)
             if (!(row >> uv[0] >> uv[1])) { error = "Invalid texture coordinate at line " + std::to_string(line_no); return false; }
             texcoords.push_back(uv);
         } else if (tag == "mtllib") {
+            mesh.material_library.clear();
             std::getline(row >> std::ws, mesh.material_library);
+            trim_whitespace(mesh.material_library);
         } else if (tag == "usemtl") {
+            active_material.clear();
             std::getline(row >> std::ws, active_material);
+            trim_whitespace(active_material);
             ++usemtl_count;
 
         } else if (tag == "f") {

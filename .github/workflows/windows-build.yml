@@ -34,7 +34,7 @@ jobs:
           } elseif (![string]::IsNullOrWhiteSpace("${{ inputs.release_version }}")) {
             $version = "${{ inputs.release_version }}".TrimStart('v')
           } else {
-            $version = "0.2.1"
+            $version = "0.2.2"
           }
           if ($version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
             throw "Invalid build version: $version"

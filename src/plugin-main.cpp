@@ -2023,24 +2023,32 @@ void draw_perspective_guides(ModelSource *data)
     const float focal = (static_cast<float>(data->height) * 0.5f) /
         std::max(std::tan(data->camera_fov * 0.00872664625997f), 0.0001f);
 
-    auto project = [&](const std::array<float, 3> &v, float &x, float &y, float &view_x, float &view_y, float &view_z) {
-        float px = v[0] * 180.0f * data->scale[0];
-        float py = v[1] * 180.0f * data->scale[1];
-        float pz = v[2] * 180.0f * data->scale[2];
-
+    // Match VSModel in model.effect exactly: quaternion, world-up yaw (Y),
+    // orbit pitch (X), then camera tilt (X). Use one transform for guide
+    // anchors and axis directions so the vanishing points follow the model.
+    auto rotate_into_view = [&](float &px, float &py, float &pz) {
         rotate_vector_by_quaternion(px, py, pz, data->orientation);
 
-        float qx = 0.0f, qy = 0.0f, qz = 0.0f;
-        qy = py * coxc - pz * cox;
-        qz = py * cox + pz * coxc;
-        py = qy; pz = qz;
-        qx = px * coyc + pz * coy;
-        qz = -px * coy + pz * coyc;
-        px = qx; pz = qz;
-        qy = py * ct - pz * st;
-        qz = py * st + pz * ct;
-        py = qy - data->camera_height;
-        pz = qz;
+        const float qx = px * coyc + pz * coy;
+        const float qz_yaw = -px * coy + pz * coyc;
+        px = qx; pz = qz_yaw;
+
+        const float qy_pitch = py * coxc - pz * cox;
+        const float qz_pitch = py * cox + pz * coxc;
+        py = qy_pitch; pz = qz_pitch;
+
+        const float qy_tilt = py * ct - pz * st;
+        const float qz_tilt = py * st + pz * ct;
+        py = qy_tilt; pz = qz_tilt;
+    };
+
+    auto project = [&](const std::array<float, 3> &v, float &x, float &y, float &view_x, float &view_y, float &view_z) {
+        float px = v[0] * (180.0f * data->scale[0]);
+        float py = v[1] * (180.0f * data->scale[1]);
+        float pz = v[2] * (180.0f * data->scale[2]);
+
+        rotate_into_view(px, py, pz);
+        py -= data->camera_height;
 
         px *= data->camera_zoom;
         py *= data->camera_zoom;
@@ -2052,25 +2060,14 @@ void draw_perspective_guides(ModelSource *data)
         y = data->height * 0.5f + data->position[1] + data->camera_pan_y + py * perspective;
     };
 
-    // Compute the projected vanishing point from each transformed model axis.
-    // Every selected edge in an axis family is drawn through this exact point.
+    // Directions have no camera translation. The uniform factor 180*zoom
+    // is applied by draw_depth_line; it cancels in the vanishing-point ratio.
     auto transform_direction = [&](int axis) {
         float px = axis == 0 ? data->scale[0] : 0.0f;
         float py = axis == 1 ? data->scale[1] : 0.0f;
         float pz = axis == 2 ? data->scale[2] : 0.0f;
-
-        rotate_vector_by_quaternion(px, py, pz, data->orientation);
-
-        float qx = 0.0f, qy = 0.0f, qz = 0.0f;
-        qy = py * coxc - pz * cox;
-        qz = py * cox + pz * coxc;
-        py = qy; pz = qz;
-        qx = px * coyc + pz * coy;
-        qz = -px * coy + pz * coyc;
-        px = qx; pz = qz;
-        qy = py * ct - pz * st;
-        qz = py * st + pz * ct;
-        return std::array<float, 3>{{px, qy, qz}};
+        rotate_into_view(px, py, pz);
+        return std::array<float, 3>{{px, py, pz}};
     };
 
     const float center_x = data->width * 0.5f + data->position[0] + data->camera_pan_x;
