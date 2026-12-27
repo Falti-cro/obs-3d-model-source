@@ -30,4 +30,21 @@ int main()
     Pose c = mid; c.position[0] = -2.0;
     assert(near(interpolate(mid, c, 0.0).position[0], 4.0));
     assert(near(interpolate(mid, c, 1.0).position[0], -2.0));
+    // Two poses on opposite sides of the signed yaw boundary differ by
+    // six degrees, not 354. Both directions and both orbit axes must work.
+    a.orbit[0] = 179.0; a.orbit[1] = 177.0;
+    b.orbit[0] = -179.0; b.orbit[1] = -177.0;
+    const Pose wrap_forward = interpolate(a, b, 0.5);
+    const Pose wrap_reverse = interpolate(b, a, 0.5);
+    assert(near(wrap_forward.orbit[0], 180.0));
+    assert(near(wrap_reverse.orbit[0], -180.0));
+    assert(near(wrap_forward.orbit[1], 180.0));
+    assert(near(wrap_reverse.orbit[1], -180.0));
+    assert(near(interpolate(a, b, 1.0).orbit[1], -177.0));
+    assert(near(interpolate(b, a, 1.0).orbit[1], 177.0));
+    assert(near(interpolate(wrap_forward, b, 0.5).orbit[1], 181.5));
+    assert(near(interpolate(wrap_forward, a, 0.5).orbit[1], 178.5));
+    // Ordinary non-wrap changes retain the existing easing trajectory.
+    assert(near(interpolate_orbit_degrees(-25.0, 25.0, 0.5), 0.0));
+    assert(near(interpolate_orbit_degrees(25.0, -25.0, 0.5), 0.0));
 }

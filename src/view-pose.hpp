@@ -40,6 +40,16 @@ inline Quaternion slerp(Quaternion a, Quaternion b, double t)
                        wa*a.y+wb*b.y, wa*a.z+wb*b.z});
 }
 
+// Camera orbit values are periodic, even though OBS stores them as signed
+// degrees. Crossing the +/-180 boundary must not take the long way around.
+// Keep exact saved endpoint values; any numerical wrap is visually identical.
+inline double interpolate_orbit_degrees(double a, double b, double t)
+{
+    if (t <= 0.0) return a;
+    if (t >= 1.0) return b;
+    return a + std::remainder(b - a, 360.0) * t;
+}
+
 inline Pose interpolate(const Pose &a, const Pose &b, double t)
 {
     t = std::clamp(t, 0.0, 1.0);
@@ -48,7 +58,7 @@ inline Pose interpolate(const Pose &a, const Pose &b, double t)
     for (int i=0; i<3; ++i) p.position[i] = a.position[i] + (b.position[i]-a.position[i])*t;
     for (int i=0; i<2; ++i) {
         p.pan[i] = a.pan[i] + (b.pan[i]-a.pan[i])*t;
-        p.orbit[i] = a.orbit[i] + (b.orbit[i]-a.orbit[i])*t;
+        p.orbit[i] = interpolate_orbit_degrees(a.orbit[i], b.orbit[i], t);
     }
     p.zoom = a.zoom + (b.zoom-a.zoom)*t;
     p.height = a.height + (b.height-a.height)*t;
