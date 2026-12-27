@@ -282,6 +282,7 @@ struct ModelSource {
     gs_eparam_t *param_scene_plane_y = nullptr;
     gs_eparam_t *param_scene_plane_z = nullptr;
     gs_eparam_t *param_scene_plane_yaw = nullptr;
+    gs_eparam_t *param_scene_plane_debug_mode = nullptr;
     struct RenderMaterial {
         obj::Material material;
         gs_vertbuffer_t *vertex_buffer = nullptr;
@@ -312,6 +313,10 @@ struct ModelSource {
     float scene_plane_width = 2.0f;
     float scene_plane_height = 1.125f;
     float scene_plane_yaw = 0.0f;
+    int scene_plane_debug_mode = 0;
+    std::mutex scene_capture_mutex;
+    obs_source_t *scene_capture_ref = nullptr;
+    std::string scene_capture_status;
     gs_stagesurf_t *readback = nullptr;
     std::shared_ptr<std::atomic<bool>> properties_open =
         std::make_shared<std::atomic<bool>>(false);
@@ -2705,6 +2710,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->scene_plane_width = static_cast<float>(obs_data_get_double(settings, "scene_plane_width"));
         data->scene_plane_height = static_cast<float>(obs_data_get_double(settings, "scene_plane_height"));
         data->scene_plane_yaw = static_cast<float>(obs_data_get_double(settings, "scene_plane_yaw"));
+        data->scene_plane_debug_mode = std::clamp((int)obs_data_get_int(settings, "scene_plane_debug_mode"), 0, 3);
     }
     data->preview_show_floor = obs_data_get_bool(settings, "preview_show_floor");
     data->rendering_mode.store(static_cast<int>(obs_data_get_int(settings, "rendering_mode")));
@@ -2885,6 +2891,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_scene_plane_y = gs_effect_get_param_by_name(data->effect, "scene_plane_y");
         data->param_scene_plane_z = gs_effect_get_param_by_name(data->effect, "scene_plane_z");
         data->param_scene_plane_yaw = gs_effect_get_param_by_name(data->effect, "scene_plane_yaw");
+        data->param_scene_plane_debug_mode = gs_effect_get_param_by_name(data->effect, "scene_plane_debug_mode");
         if (!data->param_target_tex || !data->param_width || !data->param_height ||
             !data->param_scale_x || !data->param_scale_y || !data->param_scale_z ||
             !data->param_position_x || !data->param_position_y || !data->param_position_z ||
@@ -2905,7 +2912,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_roughness_tex || !data->param_use_metallic_map || !data->param_use_roughness_map ||
             !data->param_scene_tex || !data->param_scene_plane_width || !data->param_scene_plane_height ||
             !data->param_scene_plane_x || !data->param_scene_plane_y || !data->param_scene_plane_z ||
-            !data->param_scene_plane_yaw ||
+            !data->param_scene_plane_yaw || !data->param_scene_plane_debug_mode ||
             !data->scene_target || !data->scene_plane_vertices) {
 
         } else {
@@ -2919,10 +2926,39 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
     return data;
 }
 
+void update_capture_showing(ModelSource *data, obs_source_t *scene)
+{
+    obs_source_t *previous = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(data->scene_capture_mutex);
+        if (scene == data->scene_capture_ref) return;
+        previous = data->scene_capture_ref;
+        data->scene_capture_ref = scene ? obs_source_get_ref(scene) : nullptr;
+        if (data->scene_capture_ref) obs_source_inc_showing(data->scene_capture_ref);
+    }
+    if (previous) {
+        obs_source_dec_showing(previous);
+        obs_source_release(previous);
+    }
+}
+void source_hide(void *opaque)
+{
+    auto *data = static_cast<ModelSource *>(opaque);
+    if (data) update_capture_showing(data, nullptr);
+}
+void scene_capture_status(ModelSource *data, const std::string &message)
+{
+    std::lock_guard<std::mutex> lock(data->scene_capture_mutex);
+    if (message == data->scene_capture_status) return;
+    data->scene_capture_status = message;
+    blog(LOG_INFO, "[3D Model] Live scene: %s", message.c_str());
+}
+
 void source_destroy(void *opaque)
 {
     auto *data = static_cast<ModelSource *>(opaque);
     if (!data) return;
+    update_capture_showing(data, nullptr);
     obs_enter_graphics();
     release_gpu(data);
 
@@ -3082,6 +3118,7 @@ void source_update(void *opaque, obs_data_t *settings)
         data->scene_plane_width = static_cast<float>(obs_data_get_double(settings, "scene_plane_width"));
         data->scene_plane_height = static_cast<float>(obs_data_get_double(settings, "scene_plane_height"));
         data->scene_plane_yaw = static_cast<float>(obs_data_get_double(settings, "scene_plane_yaw"));
+        data->scene_plane_debug_mode = std::clamp((int)obs_data_get_int(settings, "scene_plane_debug_mode"), 0, 3);
     }
     data->preview_show_floor = obs_data_get_bool(settings, "preview_show_floor");
     light_direction_from_settings(settings, data->light_direction);
@@ -3282,14 +3319,21 @@ gs_texture_t *render_selected_scene(ModelSource *data)
         scene_name = data->scene_name;
         enabled = data->scene_plane_enabled;
     }
-    if (!enabled || scene_name.empty())
+    if (!enabled || scene_name.empty()) {
+        update_capture_showing(data, nullptr);
         return nullptr;
+    }
 
     obs_source_t *scene_source = obs_get_source_by_name(scene_name.c_str());
-    if (!scene_source)
+    if (!scene_source) {
+        update_capture_showing(data, nullptr);
+        scene_capture_status(data, "Scene not found: " + scene_name);
         return nullptr;
+    }
     if (obs_source_get_type(scene_source) != OBS_SOURCE_TYPE_SCENE ||
         obs_source_removed(scene_source)) {
+        update_capture_showing(data, nullptr);
+        scene_capture_status(data, "Removed or non-scene source: " + scene_name);
         obs_source_release(scene_source);
         return nullptr;
     }
@@ -3297,19 +3341,24 @@ gs_texture_t *render_selected_scene(ModelSource *data)
     obs_scene_t *scene = obs_scene_from_source(scene_source);
     const char *model_name = data->source ? obs_source_get_name(data->source) : nullptr;
     if (!scene || !model_name || scene_contains_model(scene, model_name)) {
+        update_capture_showing(data, nullptr);
+        scene_capture_status(data, "Scene recursion rejected: " + scene_name);
         obs_source_release(scene_source);
         return nullptr;
     }
 
+    update_capture_showing(data, scene_source);
     const uint32_t scene_width = obs_source_get_width(scene_source);
     const uint32_t scene_height = obs_source_get_height(scene_source);
     if (!scene_width || !scene_height || scene_width > 8192 || scene_height > 8192) {
+        scene_capture_status(data, "Invalid scene dimensions: " + scene_name);
         obs_source_release(scene_source);
         return nullptr;
     }
 
     gs_texrender_reset(data->scene_target);
     if (!gs_texrender_begin(data->scene_target, scene_width, scene_height)) {
+        scene_capture_status(data, "Render target begin failed: " + scene_name);
         obs_source_release(scene_source);
         return nullptr;
     }
@@ -3320,14 +3369,22 @@ gs_texture_t *render_selected_scene(ModelSource *data)
              0.0f, static_cast<float>(scene_height), -2000.0f, 2000.0f);
     // Scene output is composited into a freshly cleared transparent RGBA target
     // each frame. Scene rendering itself remains entirely on the GPU.
+    const gs_cull_mode old_cull = gs_get_cull_mode();
+    gs_set_cull_mode(GS_NEITHER);
     gs_enable_depth_test(false);
     gs_blend_state_push();
     gs_reset_blend_state();
+    gs_enable_blending(true);
     obs_source_video_render(scene_source);
     gs_blend_state_pop();
+    gs_set_cull_mode(old_cull);
     gs_texrender_end(data->scene_target);
     obs_source_release(scene_source);
-    return gs_texrender_get_texture(data->scene_target);
+    gs_texture_t *texture = gs_texrender_get_texture(data->scene_target);
+    scene_capture_status(data, texture ? ("Captured '" + scene_name + "' at " +
+        std::to_string(scene_width) + "x" + std::to_string(scene_height)) :
+        ("No render texture: " + scene_name));
+    return texture;
 }
 
 void source_render(void *opaque, gs_effect_t *)
@@ -3365,13 +3422,15 @@ void source_render(void *opaque, gs_effect_t *)
     bool liveScene = false;
     float scene_position[3]{};
     float scene_plane_width = 0.0f, scene_plane_height = 0.0f, scene_plane_yaw = 0.0f;
+    int scene_plane_debug_mode = 0;
     {
         std::lock_guard<std::mutex> lock(data->scene_mutex);
-        liveScene = data->scene_plane_enabled && !data->scene_name.empty();
+        liveScene = data->scene_plane_enabled && (!data->scene_name.empty() || data->scene_plane_debug_mode == 2);
         std::copy(data->scene_plane_position, data->scene_plane_position + 3, scene_position);
         scene_plane_width = data->scene_plane_width;
         scene_plane_height = data->scene_plane_height;
         scene_plane_yaw = data->scene_plane_yaw;
+        scene_plane_debug_mode = data->scene_plane_debug_mode;
     }
     const bool refreshSnapshot = !data->snapshot_valid.load() || continuousMode || liveScene || data->view_transition_active ||
         (editorOpen && (data->last_snapshot_time.time_since_epoch().count() == 0 ||
@@ -3556,8 +3615,9 @@ void source_render(void *opaque, gs_effect_t *)
             model_pass = true;
         }
     }
-    if (live_scene_texture && data->scene_plane_vertices) {
-        gs_effect_set_texture(data->param_scene_tex, live_scene_texture);
+    if (liveScene && (live_scene_texture || scene_plane_debug_mode == 2) && data->scene_plane_vertices) {
+        gs_effect_set_texture(data->param_scene_tex, live_scene_texture ? live_scene_texture : data->fallback_texture);
+        gs_effect_set_float(data->param_scene_plane_debug_mode, (float)scene_plane_debug_mode);
         gs_effect_set_float(data->param_scene_plane_width, scene_plane_width);
         gs_effect_set_float(data->param_scene_plane_height, scene_plane_height);
         gs_effect_set_float(data->param_scene_plane_x, scene_position[0]);
@@ -3587,12 +3647,14 @@ void source_render(void *opaque, gs_effect_t *)
         gs_enable_blending(true);
         gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA,
                                    GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+        if (scene_plane_debug_mode != 0) gs_enable_depth_test(false);
         gs_set_cull_mode(GS_NEITHER);
         while (gs_effect_loop(data->effect, "ScenePlane")) {
             gs_load_vertexbuffer(data->scene_plane_vertices);
             gs_draw(GS_TRIS, 0, 6);
         }
         gs_set_cull_mode(GS_BACK);
+        if (scene_plane_debug_mode != 0) gs_enable_depth_test(true);
         gs_blend_state_pop();
     }
     data->shader_materials_logged = true;
@@ -3806,11 +3868,16 @@ obs_properties_t *source_properties(void *opaque)
     obs_property_list_add_string(scene_list, "(select a scene)", "");
     SceneListContext scene_context{scene_list, data ? data->source_name.c_str() : nullptr};
     obs_enum_scenes(add_scene_to_list, &scene_context);
-    obs_properties_add_float_slider(scene_plane, "scene_plane_x", "Plane X", -50.0, 50.0, 0.01);
-    obs_properties_add_float_slider(scene_plane, "scene_plane_y", "Plane Y", -50.0, 50.0, 0.01);
-    obs_properties_add_float_slider(scene_plane, "scene_plane_z", "Plane Depth (Z)", -50.0, 50.0, 0.01);
-    obs_properties_add_float_slider(scene_plane, "scene_plane_width", "Plane Width", 0.05, 50.0, 0.01);
-    obs_properties_add_float_slider(scene_plane, "scene_plane_height", "Plane Height", 0.05, 50.0, 0.01);
+    auto *debug = obs_properties_add_list(scene_plane, "scene_plane_debug_mode", "Placement / test mode", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(debug, "Normal (depth occlusion)", 0);
+    obs_property_list_add_int(debug, "Place live plane in front", 1);
+    obs_property_list_add_int(debug, "Place test grid in front", 2);
+    obs_property_list_add_int(debug, "Test live RGB (ignore alpha)", 3);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_x", "Plane X", -3.0, 3.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_y", "Plane Y", -3.0, 3.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_z", "Plane Depth (Z)", -3.0, 3.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_width", "Plane Width", 0.05, 4.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_height", "Plane Height", 0.05, 4.0, 0.01);
     obs_properties_add_float_slider(scene_plane, "scene_plane_yaw", "Plane Yaw (°)", -180.0, 180.0, 0.1);
     obs_properties_add_text(scene_plane, "scene_plane_info",
         "The selected scene is rendered live into a cleared GPU texture. Scenes containing this 3D Model source are excluded to prevent recursion. A renamed or removed scene is ignored until you select it again.", OBS_TEXT_INFO);
@@ -3916,10 +3983,11 @@ void source_defaults(obs_data_t *settings)
     obs_data_set_default_string(settings, "scene_name", "");
     obs_data_set_default_double(settings, "scene_plane_x", 0.0);
     obs_data_set_default_double(settings, "scene_plane_y", 0.0);
-    obs_data_set_default_double(settings, "scene_plane_z", -1.0);
-    obs_data_set_default_double(settings, "scene_plane_width", 2.0);
-    obs_data_set_default_double(settings, "scene_plane_height", 1.125);
+    obs_data_set_default_double(settings, "scene_plane_z", 0.0);
+    obs_data_set_default_double(settings, "scene_plane_width", 0.8);
+    obs_data_set_default_double(settings, "scene_plane_height", 0.45);
     obs_data_set_default_double(settings, "scene_plane_yaw", 0.0);
+    obs_data_set_default_int(settings, "scene_plane_debug_mode", 0);
     obs_data_set_default_bool(settings, "preview_show_floor", false);
     // Match the tested studio-light direction used for new sources.
     obs_data_set_default_double(settings, "light_x", -0.63);
@@ -3954,6 +4022,7 @@ bool obs_module_load(void)
     info.get_name = source_name;
     info.create = source_create;
     info.destroy = source_destroy;
+    info.hide = source_hide;
     info.update = source_update;
     info.get_width = source_width;
     info.get_height = source_height;

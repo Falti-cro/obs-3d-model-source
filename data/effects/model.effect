@@ -59,6 +59,7 @@ uniform float scene_plane_x;
 uniform float scene_plane_y;
 uniform float scene_plane_z;
 uniform float scene_plane_yaw;
+uniform float scene_plane_debug_mode;
 
 sampler_state textureSampler {
     Filter = Linear;
@@ -197,7 +198,14 @@ SceneOutput VSScenePlane(SceneInput v) {
 }
 
 float4 PSScenePlane(SceneOutput v) : TARGET {
+    // Explicit calibration grid separates geometry from live texture capture.
+    if (scene_plane_debug_mode > 1.5 && scene_plane_debug_mode < 2.5) {
+        float checker = fmod(floor(v.uv.x * 8.0) + floor(v.uv.y * 8.0), 2.0);
+        float3 rgb = lerp(float3(1.0, 0.05, 0.55), float3(0.05, 1.0, 0.6), checker);
+        return float4(rgb, 1.0);
+    }
     float4 color = scene_tex.Sample(textureSampler, v.uv);
+    if (scene_plane_debug_mode > 2.5) return float4(color.rgb, 1.0);
     if (color.a <= 0.001)
         discard;
     return color;

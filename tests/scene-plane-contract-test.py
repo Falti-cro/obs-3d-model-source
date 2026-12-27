@@ -7,7 +7,7 @@ plugin = (root / "src/plugin-main.cpp").read_text(encoding="utf-8")
 effect = (root / "data/effects/model.effect").read_text(encoding="utf-8")
 
 assert 'obs_data_set_default_bool(settings, "scene_plane_enabled", false)' in plugin
-assert 'if (live_scene_texture && data->scene_plane_vertices)' in plugin
+assert 'if (liveScene && (live_scene_texture || scene_plane_debug_mode == 2) && data->scene_plane_vertices)' in plugin
 assert "scene_contains_model(scene, model_name)" in plugin
 assert "gs_texrender_reset(data->scene_target)" in plugin
 assert "gs_clear(GS_CLEAR_COLOR | GS_CLEAR_DEPTH, &clear, 0.0f, 0)" in plugin
@@ -26,5 +26,10 @@ assert "focalLength / viewDepth" in scene_shader
 assert "mul(float4(p, 1.0), ViewProj)" in scene_shader
 assert "if (color.a <= 0.001)" in scene_shader and "discard;" in scene_shader
 assert 'technique ScenePlane' in effect
+assert 'scene_plane_debug_mode > 1.5' in effect
+assert 'if (scene_plane_debug_mode != 0) gs_enable_depth_test(false)' in plugin
+assert 'obs_source_inc_showing(data->scene_capture_ref)' in plugin
+assert 'obs_source_dec_showing(previous)' in plugin
+assert 'info.hide = source_hide' in plugin
 
 print("scene-plane contract checks passed (static source checks; OBS graphics runtime not exercised)")
