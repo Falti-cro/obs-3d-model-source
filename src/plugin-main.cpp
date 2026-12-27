@@ -362,7 +362,7 @@ struct ModelSource {
     float light_intensity = 4.0f;
     float ambient_intensity = 0.9f;
     float specular_intensity = 2.0f;
-    bool force_lighting = true;
+    std::atomic<bool> force_lighting{true};
     bool render_attempt_logged = false;
     bool render_success_logged = false;
     bool render_blocked_logged = false;
@@ -2732,7 +2732,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
     data->light_intensity = static_cast<float>(obs_data_get_double(settings, "light_intensity"));
     data->ambient_intensity = static_cast<float>(obs_data_get_double(settings, "ambient_intensity"));
     data->specular_intensity = static_cast<float>(obs_data_get_double(settings, "specular_intensity"));
-    data->force_lighting = obs_data_get_bool(settings, "force_lighting");
+    data->force_lighting.store(obs_data_get_bool(settings, "force_lighting"));
     data->guide_axis_enabled[0] = obs_data_get_bool(settings, "guide_axis_x");
     data->guide_axis_enabled[1] = obs_data_get_bool(settings, "guide_axis_y");
     data->guide_axis_enabled[2] = obs_data_get_bool(settings, "guide_axis_z");
@@ -3137,6 +3137,9 @@ void source_update(void *opaque, obs_data_t *settings)
     data->light_intensity = static_cast<float>(obs_data_get_double(settings, "light_intensity"));
     data->ambient_intensity = static_cast<float>(obs_data_get_double(settings, "ambient_intensity"));
     data->specular_intensity = static_cast<float>(obs_data_get_double(settings, "specular_intensity"));
+    const bool next_force_lighting = obs_data_get_bool(settings, "force_lighting");
+    if (data->force_lighting.exchange(next_force_lighting) != next_force_lighting)
+        data->snapshot_valid.store(false);
     data->lighting_diagnostics_logged = false;
     data->target_readback_logged = false;
     
@@ -3399,6 +3402,44 @@ gs_texture_t *render_selected_scene(ModelSource *data)
     return texture;
 }
 
+void bind_shared_model_uniforms(ModelSource *data, float radians, bool force_lighting)
+{
+    gs_effect_set_float(data->param_width, static_cast<float>(data->width));
+    gs_effect_set_float(data->param_height, static_cast<float>(data->height));
+    gs_effect_set_float(data->param_scale_x, 180.0f * data->scale[0]);
+    gs_effect_set_float(data->param_scale_y, 180.0f * data->scale[1]);
+    gs_effect_set_float(data->param_scale_z, 180.0f * data->scale[2]);
+    gs_effect_set_float(data->param_position_x, data->position[0]);
+    gs_effect_set_float(data->param_position_y, data->position[1]);
+    gs_effect_set_float(data->param_position_z, data->position[2]);
+    const ModelQuaternion q = normalize_quaternion(data->orientation);
+    vec4 orientation;
+    vec4_set(&orientation, static_cast<float>(q.w), static_cast<float>(q.x),
+             static_cast<float>(q.y), static_cast<float>(q.z));
+    gs_effect_set_vec4(data->param_model_orientation, &orientation);
+    gs_effect_set_float(data->param_camera_orbit_x, data->camera_orbit_x * radians);
+    gs_effect_set_float(data->param_camera_orbit_y, data->camera_orbit_y * radians);
+    gs_effect_set_float(data->param_camera_zoom, data->camera_zoom);
+    gs_effect_set_float(data->param_camera_height, data->camera_height);
+    gs_effect_set_float(data->param_camera_tilt, data->camera_tilt * radians);
+    gs_effect_set_float(data->param_camera_fov, data->camera_fov);
+    gs_effect_set_float(data->param_camera_pan_x, data->camera_pan_x);
+    gs_effect_set_float(data->param_camera_pan_y, data->camera_pan_y);
+    gs_effect_set_float(data->param_light_x, data->light_direction[0]);
+    gs_effect_set_float(data->param_light_y, data->light_direction[1]);
+    gs_effect_set_float(data->param_light_z, data->light_direction[2]);
+    gs_effect_set_float(data->param_light_intensity, data->light_intensity);
+    gs_effect_set_float(data->param_ambient_intensity, data->ambient_intensity);
+    gs_effect_set_float(data->param_specular_intensity, data->specular_intensity);
+    gs_effect_set_float(data->param_force_lighting,
+                        force_lighting ? 1.0f : 0.0f);
+    gs_effect_set_texture(data->param_environment_tex,
+                          data->environment_texture ? data->environment_texture : data->fallback_texture);
+    gs_effect_set_float(data->param_use_environment, data->environment_texture ? 1.0f : 0.0f);
+    gs_effect_set_float(data->param_environment_intensity, data->environment_intensity);
+    gs_effect_set_float(data->param_studio_reflection_intensity, data->studio_reflection_intensity);
+}
+
 void source_render(void *opaque, gs_effect_t *)
 {
     auto *data = static_cast<ModelSource *>(opaque);
@@ -3554,49 +3595,19 @@ void source_render(void *opaque, gs_effect_t *)
     gs_depth_function(GS_GREATER);
     gs_set_cull_mode(GS_BACK);
 
-    gs_effect_set_float(data->param_width, static_cast<float>(data->width));
-    gs_effect_set_float(data->param_height, static_cast<float>(data->height));
-    gs_effect_set_float(data->param_scale_x, 180.0f * data->scale[0]);
-    gs_effect_set_float(data->param_scale_y, 180.0f * data->scale[1]);
-    gs_effect_set_float(data->param_scale_z, 180.0f * data->scale[2]);
-    gs_effect_set_float(data->param_position_x, data->position[0]);
-    gs_effect_set_float(data->param_position_y, data->position[1]);
-    gs_effect_set_float(data->param_position_z, data->position[2]);
-    vec4 model_orientation;
-    const ModelQuaternion orientation = normalize_quaternion(data->orientation);
-    vec4_set(&model_orientation, static_cast<float>(orientation.w),
-             static_cast<float>(orientation.x), static_cast<float>(orientation.y),
-             static_cast<float>(orientation.z));
-    gs_effect_set_vec4(data->param_model_orientation, &model_orientation);
     const float radians = 0.01745329251994329577f;
-    gs_effect_set_float(data->param_camera_orbit_x, data->camera_orbit_x * radians);
-    gs_effect_set_float(data->param_camera_orbit_y, data->camera_orbit_y * radians);
-    gs_effect_set_float(data->param_camera_zoom, data->camera_zoom);
-    gs_effect_set_float(data->param_camera_height, data->camera_height);
-    gs_effect_set_float(data->param_camera_tilt, data->camera_tilt * radians);
-    gs_effect_set_float(data->param_camera_fov, data->camera_fov);
-    gs_effect_set_float(data->param_camera_pan_x, data->camera_pan_x);
-    gs_effect_set_float(data->param_camera_pan_y, data->camera_pan_y);
-    gs_effect_set_float(data->param_light_x, data->light_direction[0]);
-    gs_effect_set_float(data->param_light_y, data->light_direction[1]);
-    gs_effect_set_float(data->param_light_z, data->light_direction[2]);
-    gs_effect_set_float(data->param_light_intensity, data->light_intensity);
-    gs_effect_set_float(data->param_ambient_intensity, data->ambient_intensity);
-    gs_effect_set_float(data->param_specular_intensity, data->specular_intensity);
-    gs_effect_set_float(data->param_force_lighting, data->force_lighting ? 1.0f : 0.0f);
-    gs_effect_set_texture(data->param_environment_tex,
-                          data->environment_texture ? data->environment_texture : data->fallback_texture);
-    gs_effect_set_float(data->param_use_environment, data->environment_texture ? 1.0f : 0.0f);
-    gs_effect_set_float(data->param_environment_intensity, data->environment_intensity);
-    gs_effect_set_float(data->param_studio_reflection_intensity, data->studio_reflection_intensity);
 
     if (!data->lighting_diagnostics_logged) {
         
         log_lighting_normal_diagnostics(data);
     }
 
+    const bool frame_force_lighting = data->force_lighting.load(std::memory_order_relaxed);
     bool model_pass = false;
     for (const auto &material : data->render_materials) {
+        // OBS clears effect parameter values at technique end; rebind the
+        // shared model state before each material technique.
+        bind_shared_model_uniforms(data, radians, frame_force_lighting);
         vec4 diffuse;
         vec4_set(&diffuse, material.material.diffuse[0], material.material.diffuse[1],
                  material.material.diffuse[2], 1.0f);

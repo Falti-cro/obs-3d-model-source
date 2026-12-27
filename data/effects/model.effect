@@ -282,6 +282,11 @@ float4 PSModel(ModelOutput v) : TARGET {
     float4 base_color = diffuse_color;
     if (use_texture > 0.5)
         base_color *= diffuse_tex.Sample(materialSampler, v.uv);
+    float3 emission = has_emissive > 0.5 ? emissive_color.rgb : float3(0.0, 0.0, 0.0);
+    // MTL illum=0 remains an unlit diffuse/emissive material unless the
+    // explicit Force Lighting override is enabled. Do this before PBR work.
+    if (illumination_model < 0.5 && force_lighting < 0.5)
+        return float4(base_color.rgb + emission, base_color.a * opacity);
 
     // A PBR map supplies the per-pixel value; it must replace, not
     // multiply, the scalar fallback (metallic defaults to zero).
@@ -368,9 +373,6 @@ float4 PSModel(ModelOutput v) : TARGET {
     // illum 0 is unlit; illum 1 is diffuse-only. Models 2-10 use the
     // common specular PBR approximation; advanced refraction modes are not
     // physically simulated by this real-time renderer.
-    float3 emission = has_emissive > 0.5 ? emissive_color.rgb : float3(0.0, 0.0, 0.0);
-    if (illumination_model < 0.5 && force_lighting < 0.5)
-        return float4(base_color.rgb + emission, base_color.a * opacity);
     return float4(ambient + direct + environment + emission, base_color.a * opacity);
 }
 // Lightweight FXAA-style edge smoothing. This is a single additional
