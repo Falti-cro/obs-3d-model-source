@@ -1,5 +1,6 @@
 uniform float4x4 ViewProj;
 uniform texture2d target_tex;
+uniform float edge_softening_pixels;
 uniform float width;
 uniform float height;
 uniform float scale_x;
@@ -383,7 +384,7 @@ float Luma(float3 color)
     return dot(color, float3(0.299, 0.587, 0.114));
 }
 
-float4 FXAA(ScreenInput v) : TARGET
+float4 LegacyFXAA(ScreenInput v)
 {
     float2 texel = float2(1.0 / max(width, 1.0), 1.0 / max(height, 1.0));
     float3 rgbM = target_tex.Sample(textureSampler, v.uv).rgb;
@@ -411,6 +412,48 @@ float4 FXAA(ScreenInput v) : TARGET
     float blendAmount = saturate((contrast - 0.0312) / max(lumaMax, 0.001));
     blendAmount = min(blendAmount * 0.5, 0.5);
     return float4(lerp(rgbM, rgbBlend, blendAmount), alpha);
+}
+
+float4 SofteningRow(float2 uv, float dx)
+{
+    return (target_tex.Sample(textureSampler, uv + float2(-2.0 * dx, 0.0)) +
+            4.0 * target_tex.Sample(textureSampler, uv + float2(-dx, 0.0)) +
+            6.0 * target_tex.Sample(textureSampler, uv) +
+            4.0 * target_tex.Sample(textureSampler, uv + float2(dx, 0.0)) +
+            target_tex.Sample(textureSampler, uv + float2(2.0 * dx, 0.0))) / 16.0;
+}
+
+float4 SofteningRowSmall(float2 uv, float dx)
+{
+    return (5.0 * target_tex.Sample(textureSampler, uv + float2(-dx, 0.0)) +
+            6.0 * target_tex.Sample(textureSampler, uv) +
+            5.0 * target_tex.Sample(textureSampler, uv + float2(dx, 0.0))) / 16.0;
+}
+
+float4 FXAA(ScreenInput v) : TARGET
+{
+    // Preserve the historical Draw output exactly when softening is off.
+    if (edge_softening_pixels <= 0.0)
+        return LegacyFXAA(v);
+
+    float2 radius = float2(edge_softening_pixels / max(width, 1.0),
+                           edge_softening_pixels / max(height, 1.0));
+    // Binomial Gaussian: combine adjacent samples with bilinear filtering
+    // when the entire radius is at most one texel. At larger radii use all
+    // 25 taps, including intermediate samples, to avoid a sparse ring.
+    // These kernels agree at radius=1. Filter premultiplied RGBA together.
+    if (edge_softening_pixels <= 1.0) {
+        float2 offset = radius * 0.6;
+        return (5.0 * SofteningRowSmall(v.uv + float2(0.0, -offset.y), offset.x) +
+                6.0 * SofteningRowSmall(v.uv, offset.x) +
+                5.0 * SofteningRowSmall(v.uv + float2(0.0, offset.y), offset.x)) / 16.0;
+    }
+    float2 spacing = radius * 0.5;
+    return (SofteningRow(v.uv + float2(0.0, -2.0 * spacing.y), spacing.x) +
+            4.0 * SofteningRow(v.uv + float2(0.0, -spacing.y), spacing.x) +
+            6.0 * SofteningRow(v.uv, spacing.x) +
+            4.0 * SofteningRow(v.uv + float2(0.0, spacing.y), spacing.x) +
+            SofteningRow(v.uv + float2(0.0, 2.0 * spacing.y), spacing.x)) / 16.0;
 }
 
 technique Custom1 {

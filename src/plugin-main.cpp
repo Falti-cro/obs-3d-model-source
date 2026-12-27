@@ -224,6 +224,7 @@ struct ModelSource {
     std::string error;
     gs_effect_t *effect = nullptr;
     gs_eparam_t *param_target_tex = nullptr;
+    gs_eparam_t *param_edge_softening = nullptr;
     gs_eparam_t *param_width = nullptr;
     gs_eparam_t *param_height = nullptr;
     gs_eparam_t *param_scale_x = nullptr;
@@ -357,6 +358,7 @@ struct ModelSource {
     float camera_fov = 30.0f;
     float camera_pan_x = 0.0f;
     float camera_pan_y = 0.0f;
+    std::atomic<float> edge_softening_pixels{0.0f};
     bool preview_show_floor = false;
     float light_direction[3] = {-0.63f, -0.36f, 0.78f};
     float light_intensity = 4.0f;
@@ -2711,6 +2713,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
     if (data->camera_fov < 20.0f || data->camera_fov > 100.0f) data->camera_fov = 30.0f;
     data->camera_pan_x = static_cast<float>(obs_data_get_double(settings, "camera_pan_x"));
     data->camera_pan_y = static_cast<float>(obs_data_get_double(settings, "camera_pan_y"));
+    data->edge_softening_pixels.store(static_cast<float>(
+        std::clamp(obs_data_get_double(settings, "edge_softening_pixels"), 0.0, 5.0)));
     {
         const char *name = obs_data_get_string(settings, "scene_name");
         std::lock_guard<std::mutex> lock(data->scene_mutex);
@@ -2844,6 +2848,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
 
     } else {
         data->param_target_tex = gs_effect_get_param_by_name(data->effect, "target_tex");
+        data->param_edge_softening = gs_effect_get_param_by_name(data->effect, "edge_softening_pixels");
         data->param_width = gs_effect_get_param_by_name(data->effect, "width");
         data->param_height = gs_effect_get_param_by_name(data->effect, "height");
         data->param_scale_x = gs_effect_get_param_by_name(data->effect, "scale_x");
@@ -2904,7 +2909,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_scene_plane_z = gs_effect_get_param_by_name(data->effect, "scene_plane_z");
         data->param_scene_plane_yaw = gs_effect_get_param_by_name(data->effect, "scene_plane_yaw");
         data->param_scene_plane_debug_mode = gs_effect_get_param_by_name(data->effect, "scene_plane_debug_mode");
-        if (!data->param_target_tex || !data->param_width || !data->param_height ||
+        if (!data->param_target_tex || !data->param_edge_softening || !data->param_width || !data->param_height ||
             !data->param_scale_x || !data->param_scale_y || !data->param_scale_z ||
             !data->param_position_x || !data->param_position_y || !data->param_position_z ||
             !data->param_model_orientation ||
@@ -3119,6 +3124,8 @@ void source_update(void *opaque, obs_data_t *settings)
     if (data->camera_fov < 20.0f || data->camera_fov > 100.0f) data->camera_fov = 30.0f;
     data->camera_pan_x = static_cast<float>(obs_data_get_double(settings, "camera_pan_x"));
     data->camera_pan_y = static_cast<float>(obs_data_get_double(settings, "camera_pan_y"));
+    data->edge_softening_pixels.store(static_cast<float>(
+        std::clamp(obs_data_get_double(settings, "edge_softening_pixels"), 0.0, 5.0)));
     {
         const char *name = obs_data_get_string(settings, "scene_name");
         std::lock_guard<std::mutex> lock(data->scene_mutex);
@@ -3453,6 +3460,7 @@ void source_render(void *opaque, gs_effect_t *)
     SourceRenderGuard render_guard(data);
     if (!render_guard.entered) return;
     const gs_cull_mode caller_cull_mode = gs_get_cull_mode();
+    const float frame_softening = data->edge_softening_pixels.load(std::memory_order_relaxed);
     const auto now = std::chrono::steady_clock::now();
     const int requested_view = data->pending_view_slot.exchange(-1);
     if (requested_view >= 0 && requested_view < 3) {
@@ -3494,10 +3502,18 @@ void source_render(void *opaque, gs_effect_t *)
             gs_set_cull_mode(GS_NEITHER);
             gs_effect_set_float(data->param_width, static_cast<float>(data->width));
             gs_effect_set_float(data->param_height, static_cast<float>(data->height));
+            gs_effect_set_float(data->param_edge_softening, frame_softening);
             gs_effect_set_texture(data->param_target_tex, cachedTexture);
+            gs_blend_state_push();
+            if (frame_softening > 0.0f) {
+                gs_enable_blending(true);
+                gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA,
+                                           GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+            }
             while (gs_effect_loop(data->effect, "Draw"))
                 gs_draw_sprite_subregion(cachedTexture, 0, 0, 0,
                                          data->width, data->height);
+            gs_blend_state_pop();
         }
         gs_set_cull_mode(caller_cull_mode);
         return;
@@ -3817,12 +3833,22 @@ void source_render(void *opaque, gs_effect_t *)
     // or unset effect parameters from the model pass.
     gs_effect_set_float(data->param_width, static_cast<float>(data->width));
     gs_effect_set_float(data->param_height, static_cast<float>(data->height));
+    gs_effect_set_float(data->param_edge_softening, frame_softening);
     gs_effect_set_texture(data->param_target_tex, texture);
     bool output_pass = false;
+    // The softening pass returns premultiplied RGBA. Avoid multiplying
+    // transparent edge colors by coverage again on OBS' default blend.
+    gs_blend_state_push();
+    if (frame_softening > 0.0f) {
+        gs_enable_blending(true);
+        gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA,
+                                   GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+    }
     while (gs_effect_loop(data->effect, "Draw")) {
         gs_draw_sprite_subregion(texture, 0, 0, 0, data->width, data->height);
         output_pass = true;
     }
+    gs_blend_state_pop();
 
     if (output_pass && !data->render_success_logged) {
         
@@ -3858,6 +3884,9 @@ obs_properties_t *source_properties(void *opaque)
         "this window is open. When it closes, OBS keeps the last image; "
         "3D rendering and autorotation pause until the window is opened again "
         "or a setting changes.", OBS_TEXT_INFO);
+    obs_properties_add_float_slider(props, "edge_softening_pixels", "Edge Softening (pixels)", 0.0, 5.0, 0.1);
+    obs_properties_add_text(props, "edge_softening_info",
+        "0 keeps the legacy output exact. Start around 0.7–0.8 pixels for gentle edge softening.", OBS_TEXT_INFO);
     obs_property_t *save_snapshot_button = obs_properties_add_button2(
         props, "save_snapshot_png", "Save Snapshot as PNG…",
         save_snapshot_png_clicked, data);
@@ -3997,6 +4026,7 @@ void source_defaults(obs_data_t *settings)
 
     // Continuous rendering is the default to preserve live 3D and autorotation.
     obs_data_set_default_int(settings, "rendering_mode", 0);
+    obs_data_set_default_double(settings, "edge_softening_pixels", 0.0);
 
     // Resettable transform defaults. The OBJ path is intentionally not
     // defaulted: OBS' Defaults button must not discard the selected model.
