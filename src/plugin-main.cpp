@@ -3627,6 +3627,15 @@ void source_render(void *opaque, gs_effect_t *)
                             scene_plane_yaw * 0.01745329251994329577f);
         gs_effect_set_float(data->param_width, static_cast<float>(data->width));
         gs_effect_set_float(data->param_height, static_cast<float>(data->height));
+        // libobs gs_technique_end clears all effect parameter current values.
+        // ScenePlane has a different vertex shader from Custom1, so explicitly
+        // bind its complete model transform after the preceding OBJ pass.
+        gs_effect_set_float(data->param_scale_x, 180.0f * data->scale[0]);
+        gs_effect_set_float(data->param_scale_y, 180.0f * data->scale[1]);
+        gs_effect_set_float(data->param_scale_z, 180.0f * data->scale[2]);
+        gs_effect_set_float(data->param_position_x, data->position[0]);
+        gs_effect_set_float(data->param_position_y, data->position[1]);
+        gs_effect_set_float(data->param_position_z, data->position[2]);
         gs_effect_set_float(data->param_camera_orbit_x, data->camera_orbit_x * radians);
         gs_effect_set_float(data->param_camera_orbit_y, data->camera_orbit_y * radians);
         gs_effect_set_float(data->param_camera_zoom, data->camera_zoom);

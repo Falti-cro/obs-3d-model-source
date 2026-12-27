@@ -32,4 +32,10 @@ assert 'obs_source_inc_showing(data->scene_capture_ref)' in plugin
 assert 'obs_source_dec_showing(previous)' in plugin
 assert 'info.hide = source_hide' in plugin
 
+plane_pass = plugin[plugin.index("if (liveScene && (live_scene_texture || scene_plane_debug_mode == 2)"):plugin.index('while (gs_effect_loop(data->effect, "ScenePlane"))')]
+for param in ("width", "height", "scale_x", "scale_y", "scale_z", "position_x", "position_y", "position_z",
+              "camera_orbit_x", "camera_orbit_y", "camera_zoom", "camera_height", "camera_tilt", "camera_fov",
+              "camera_pan_x", "camera_pan_y", "model_orientation", "scene_plane_debug_mode",
+              "scene_plane_x", "scene_plane_y", "scene_plane_z", "scene_plane_width", "scene_plane_height", "scene_plane_yaw"):
+    assert f"data->param_{param}" in plane_pass, f"ScenePlane did not rebind {param} after technique end"
 print("scene-plane contract checks passed (static source checks; OBS graphics runtime not exercised)")
