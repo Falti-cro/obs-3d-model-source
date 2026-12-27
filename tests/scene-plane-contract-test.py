@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Static regression checks for the OBS scene plane source path."""
+from pathlib import Path
+
+root = Path(__file__).resolve().parents[1]
+plugin = (root / "src/plugin-main.cpp").read_text(encoding="utf-8")
+effect = (root / "data/effects/model.effect").read_text(encoding="utf-8")
+
+assert 'obs_data_set_default_bool(settings, "scene_plane_enabled", false)' in plugin
+assert 'if (live_scene_texture && data->scene_plane_vertices)' in plugin
+assert "scene_contains_model(scene, model_name)" in plugin
+assert "gs_texrender_reset(data->scene_target)" in plugin
+assert "gs_clear(GS_CLEAR_COLOR | GS_CLEAR_DEPTH, &clear, 0.0f, 0)" in plugin
+assert "obs_source_video_render(scene_source)" in plugin
+assert "gs_stage_texture(data->readback, texture)" not in plugin[plugin.index("gs_texture_t *render_selected_scene"):plugin.index("void source_render")]
+
+scene_shader = effect[effect.index("SceneOutput VSScenePlane"):effect.index("float DistributionGGX")]
+assert "p = RotateByQuaternion(p, model_orientation)" in scene_shader
+assert "p *= float3(scale_x, scale_y, scale_z)" in scene_shader
+assert "p.z += position_z" in scene_shader
+assert "position_x + camera_pan_x" in scene_shader and "position_y + camera_pan_y" in scene_shader
+assert "SourceRenderGuard render_guard(data)" in plugin
+assert "pending_view_slot.exchange(-1)" in plugin
+assert "liveScene || data->view_transition_active" in plugin
+assert "focalLength / viewDepth" in scene_shader
+assert "mul(float4(p, 1.0), ViewProj)" in scene_shader
+assert "if (color.a <= 0.001)" in scene_shader and "discard;" in scene_shader
+assert 'technique ScenePlane' in effect
+
+print("scene-plane contract checks passed (static source checks; OBS graphics runtime not exercised)")

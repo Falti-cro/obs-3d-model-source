@@ -62,3 +62,9 @@ install(TARGETS obs-3d-model-source
   RUNTIME DESTINATION "obs-plugins/64bit"
   LIBRARY DESTINATION "obs-plugins/64bit")
 install(FILES data/effects/model.effect DESTINATION "data/obs-plugins/obs-3d-model-source/effects")
+
+include(CTest)
+if(BUILD_TESTING)
+  add_executable(view-pose-test tests/view-pose-test.cpp)
+  add_test(NAME view-pose-test COMMAND view-pose-test)
+endif()

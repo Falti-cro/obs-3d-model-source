@@ -1,0 +1,59 @@
+#pragma once
+
+#include <algorithm>
+#include <cmath>
+
+namespace view_pose {
+struct Quaternion { double w = 1.0, x = 0.0, y = 0.0, z = 0.0; };
+struct Pose {
+    Quaternion orientation;
+    double position[3]{};
+    double pan[2]{};
+    double zoom = 1.0;
+    double orbit[2]{};
+    double height = 0.0;
+    double tilt = 0.0;
+    double fov = 30.0;
+};
+
+inline Quaternion normalized(Quaternion q)
+{
+    const double n = std::sqrt(q.w*q.w + q.x*q.x + q.y*q.y + q.z*q.z);
+    if (n <= 1e-12) return {};
+    return {q.w/n, q.x/n, q.y/n, q.z/n};
+}
+
+inline Quaternion slerp(Quaternion a, Quaternion b, double t)
+{
+    a = normalized(a); b = normalized(b);
+    double dot = a.w*b.w + a.x*b.x + a.y*b.y + a.z*b.z;
+    if (dot < 0.0) { b = {-b.w, -b.x, -b.y, -b.z}; dot = -dot; }
+    dot = std::clamp(dot, -1.0, 1.0);
+    if (dot > 0.9995) return normalized({
+        a.w + t*(b.w-a.w), a.x + t*(b.x-a.x),
+        a.y + t*(b.y-a.y), a.z + t*(b.z-a.z)});
+    const double theta = std::acos(dot);
+    const double sin_theta = std::sin(theta);
+    const double wa = std::sin((1.0-t)*theta) / sin_theta;
+    const double wb = std::sin(t*theta) / sin_theta;
+    return normalized({wa*a.w+wb*b.w, wa*a.x+wb*b.x,
+                       wa*a.y+wb*b.y, wa*a.z+wb*b.z});
+}
+
+inline Pose interpolate(const Pose &a, const Pose &b, double t)
+{
+    t = std::clamp(t, 0.0, 1.0);
+    Pose p;
+    p.orientation = slerp(a.orientation, b.orientation, t);
+    for (int i=0; i<3; ++i) p.position[i] = a.position[i] + (b.position[i]-a.position[i])*t;
+    for (int i=0; i<2; ++i) {
+        p.pan[i] = a.pan[i] + (b.pan[i]-a.pan[i])*t;
+        p.orbit[i] = a.orbit[i] + (b.orbit[i]-a.orbit[i])*t;
+    }
+    p.zoom = a.zoom + (b.zoom-a.zoom)*t;
+    p.height = a.height + (b.height-a.height)*t;
+    p.tilt = a.tilt + (b.tilt-a.tilt)*t;
+    p.fov = a.fov + (b.fov-a.fov)*t;
+    return p;
+}
+} // namespace view_pose

@@ -29,6 +29,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstring>
@@ -44,6 +45,7 @@
 #include <memory>
 
 #include "obj-loader.hpp"
+#include "view-pose.hpp"
 
 namespace {
 void show_message_async(const QString &title, const QString &message, QMessageBox::Icon icon)
@@ -273,6 +275,13 @@ struct ModelSource {
     gs_eparam_t *param_roughness_tex = nullptr;
     gs_eparam_t *param_use_metallic_map = nullptr;
     gs_eparam_t *param_use_roughness_map = nullptr;
+    gs_eparam_t *param_scene_tex = nullptr;
+    gs_eparam_t *param_scene_plane_width = nullptr;
+    gs_eparam_t *param_scene_plane_height = nullptr;
+    gs_eparam_t *param_scene_plane_x = nullptr;
+    gs_eparam_t *param_scene_plane_y = nullptr;
+    gs_eparam_t *param_scene_plane_z = nullptr;
+    gs_eparam_t *param_scene_plane_yaw = nullptr;
     struct RenderMaterial {
         obj::Material material;
         gs_vertbuffer_t *vertex_buffer = nullptr;
@@ -294,6 +303,15 @@ struct ModelSource {
     float environment_intensity = 1.0f;
     float studio_reflection_intensity = 1.0f;
     gs_texrender_t *target = nullptr;
+    gs_texrender_t *scene_target = nullptr;
+    gs_vertbuffer_t *scene_plane_vertices = nullptr;
+    std::mutex scene_mutex;
+    std::string scene_name;
+    bool scene_plane_enabled = false;
+    float scene_plane_position[3] = {0.0f, 0.0f, -1.0f};
+    float scene_plane_width = 2.0f;
+    float scene_plane_height = 1.125f;
+    float scene_plane_yaw = 0.0f;
     gs_stagesurf_t *readback = nullptr;
     std::shared_ptr<std::atomic<bool>> properties_open =
         std::make_shared<std::atomic<bool>>(false);
@@ -316,6 +334,15 @@ struct ModelSource {
     struct HotkeyContext { ModelSource *source; int axis; };
     HotkeyContext hotkey_contexts[3]{};
     obs_hotkey_id autorotate_hotkeys[3] = {OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
+    struct ViewHotkeyContext { ModelSource *source; int slot; };
+    ViewHotkeyContext view_hotkey_contexts[3]{};
+    obs_hotkey_id view_hotkeys[3] = {OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID, OBS_INVALID_HOTKEY_ID};
+    view_pose::Pose view_transition_start{};
+    view_pose::Pose view_transition_target{};
+    std::chrono::steady_clock::time_point view_transition_time{};
+    double view_transition_seconds = 1.0;
+    bool view_transition_active = false;
+    std::atomic<int> pending_view_slot{-1};
     float camera_orbit_x = 0.0f;
     float camera_orbit_y = 0.0f;
     float camera_zoom = 1.0f;
@@ -1670,6 +1697,109 @@ void remove_plugin_undo_redo_filter()
 
 const char *source_name(void *) { return "3D Model"; }
 
+view_pose::Pose current_view_pose(const ModelSource *data)
+{
+    view_pose::Pose p;
+    p.orientation = {data->orientation.w, data->orientation.x,
+                    data->orientation.y, data->orientation.z};
+    for (int i = 0; i < 3; ++i) p.position[i] = data->position[i];
+    p.pan[0] = data->camera_pan_x; p.pan[1] = data->camera_pan_y;
+    p.zoom = data->camera_zoom;
+    p.orbit[0] = data->camera_orbit_x; p.orbit[1] = data->camera_orbit_y;
+    p.height = data->camera_height; p.tilt = data->camera_tilt; p.fov = data->camera_fov;
+    return p;
+}
+
+void apply_view_pose(ModelSource *data, const view_pose::Pose &p)
+{
+    data->orientation = normalize_quaternion({p.orientation.w, p.orientation.x,
+                                               p.orientation.y, p.orientation.z});
+    for (int i = 0; i < 3; ++i) data->position[i] = static_cast<float>(p.position[i]);
+    data->camera_pan_x = static_cast<float>(p.pan[0]);
+    data->camera_pan_y = static_cast<float>(p.pan[1]);
+    data->camera_zoom = static_cast<float>(p.zoom);
+    data->camera_orbit_x = static_cast<float>(p.orbit[0]);
+    data->camera_orbit_y = static_cast<float>(p.orbit[1]);
+    data->camera_height = static_cast<float>(p.height);
+    data->camera_tilt = static_cast<float>(p.tilt);
+    data->camera_fov = static_cast<float>(p.fov);
+}
+
+view_pose::Pose read_view_slot(obs_data_t *settings, int slot)
+{
+    const std::string prefix = "view" + std::to_string(slot + 1) + "_";
+    auto number = [settings, &prefix](const char *key) {
+        return obs_data_get_double(settings, (prefix + key).c_str());
+    };
+    view_pose::Pose p;
+    p.orientation = {number("qw"), number("qx"), number("qy"), number("qz")};
+    p.position[0] = number("px"); p.position[1] = number("py"); p.position[2] = number("pz");
+    p.pan[0] = number("panx"); p.pan[1] = number("pany");
+    p.zoom = number("zoom"); p.orbit[0] = number("orbitx"); p.orbit[1] = number("orbity");
+    p.height = number("height"); p.tilt = number("tilt"); p.fov = number("fov");
+    return p;
+}
+
+void write_view_slot(obs_data_t *settings, int slot, const view_pose::Pose &p)
+{
+    const std::string prefix = "view" + std::to_string(slot + 1) + "_";
+    auto put = [settings, &prefix](const char *key, double value) {
+        obs_data_set_double(settings, (prefix + key).c_str(), value);
+    };
+    put("qw", p.orientation.w); put("qx", p.orientation.x);
+    put("qy", p.orientation.y); put("qz", p.orientation.z);
+    put("px", p.position[0]); put("py", p.position[1]); put("pz", p.position[2]);
+    put("panx", p.pan[0]); put("pany", p.pan[1]); put("zoom", p.zoom);
+    put("orbitx", p.orbit[0]); put("orbity", p.orbit[1]);
+    put("height", p.height); put("tilt", p.tilt); put("fov", p.fov);
+    obs_data_set_bool(settings, (prefix + "valid").c_str(), true);
+}
+
+bool save_view_clicked(obs_properties_t *, obs_property_t *, void *opaque)
+{
+    auto *context = static_cast<ModelSource::ViewHotkeyContext *>(opaque);
+    if (!context || !context->source || !context->source->source) return false;
+    obs_data_t *settings = obs_source_get_settings(context->source->source);
+    write_view_slot(settings, context->slot, current_view_pose(context->source));
+    obs_source_update(context->source->source, settings);
+    obs_data_release(settings);
+    return false;
+}
+
+void view_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed)
+{
+    auto *context = static_cast<ModelSource::ViewHotkeyContext *>(opaque);
+    if (!pressed || !context || !context->source || !context->source->source) return;
+    // OBS's hotkey callback can be on another thread. Consume the request in
+    // source_render, where the current interpolated pose is authoritative.
+    context->source->pending_view_slot.store(context->slot);
+}
+
+void persist_current_view(ModelSource *data)
+{
+    obs_data_t *settings = obs_source_get_settings(data->source);
+    if (!settings) return;
+    const auto target = current_view_pose(data);
+    obs_data_set_double(settings, "position_x", target.position[0]);
+    obs_data_set_double(settings, "position_y", target.position[1]);
+    obs_data_set_double(settings, "position_z", target.position[2]);
+    obs_data_set_double(settings, "orientation_w", target.orientation.w);
+    obs_data_set_double(settings, "orientation_x", target.orientation.x);
+    obs_data_set_double(settings, "orientation_y", target.orientation.y);
+    obs_data_set_double(settings, "orientation_z", target.orientation.z);
+    obs_data_set_double(settings, "camera_pan_x", target.pan[0]);
+    obs_data_set_double(settings, "camera_pan_y", target.pan[1]);
+    obs_data_set_double(settings, "camera_zoom", target.zoom);
+    obs_data_set_double(settings, "camera_orbit_x", target.orbit[0]);
+    obs_data_set_double(settings, "camera_orbit_y", target.orbit[1]);
+    obs_data_set_double(settings, "camera_height", target.height);
+    obs_data_set_double(settings, "camera_tilt", target.tilt);
+    obs_data_set_double(settings, "camera_fov", target.fov);
+    // This is the source's retained settings object. Don't schedule a
+    // deferred source_update that would cancel or jump a camera flight.
+    obs_data_release(settings);
+}
+
 void autorotate_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 {
     if (!pressed || !opaque) return;
@@ -1709,6 +1839,14 @@ void release_gpu(ModelSource *data)
     if (data->target) {
         gs_texrender_destroy(data->target);
         data->target = nullptr;
+    }
+    if (data->scene_target) {
+        gs_texrender_destroy(data->scene_target);
+        data->scene_target = nullptr;
+    }
+    if (data->scene_plane_vertices) {
+        gs_vertexbuffer_destroy(data->scene_plane_vertices);
+        data->scene_plane_vertices = nullptr;
     }
     if (data->readback) {
         gs_stagesurface_destroy(data->readback);
@@ -2325,6 +2463,83 @@ bool obj_path_modified(obs_properties_t *props, obs_property_t *, obs_data_t *se
     return true;
 }
 
+struct SceneScanContext {
+    const char *target_name;
+    std::unordered_set<obs_scene_t *> visited;
+    bool found = false;
+};
+bool scan_scene_tree(obs_scene_t *scene, SceneScanContext &scan);
+bool scan_scene_item(obs_scene_t *, obs_sceneitem_t *item, void *opaque)
+{
+    auto &scan = *static_cast<SceneScanContext *>(opaque);
+    obs_source_t *child = obs_sceneitem_get_source(item);
+    const char *name = child ? obs_source_get_name(child) : nullptr;
+    if (name && std::strcmp(name, scan.target_name) == 0) {
+        scan.found = true;
+        return false;
+    }
+    obs_scene_t *nested = obs_sceneitem_is_group(item)
+        ? obs_sceneitem_group_get_scene(item)
+        : (child && obs_source_get_type(child) == OBS_SOURCE_TYPE_SCENE
+            ? obs_scene_from_source(child) : nullptr);
+    if (nested && scan_scene_tree(nested, scan)) {
+        scan.found = true;
+        return false;
+    }
+    return true;
+}
+bool scan_scene_tree(obs_scene_t *scene, SceneScanContext &scan)
+{
+    if (!scene) return false;
+    if (scan.visited.count(scene)) return false;
+    // Fail closed on pathological nested graphs.
+    if (scan.visited.size() >= 64) return true;
+    scan.visited.insert(scene);
+    obs_scene_enum_items(scene, scan_scene_item, &scan);
+    return scan.found;
+}
+bool scene_contains_model(obs_scene_t *scene, const char *model_name)
+{
+    if (!model_name) return true;
+    SceneScanContext scan{model_name, {}, false};
+    return scan_scene_tree(scene, scan);
+}
+
+thread_local std::array<const ModelSource *,64> render_stack{};
+thread_local size_t render_stack_depth = 0;
+struct SourceRenderGuard {
+    bool entered = false;
+    explicit SourceRenderGuard(const ModelSource *source)
+    {
+        for (size_t i = 0; i < render_stack_depth; ++i)
+            if (render_stack[i] == source) return;
+        if (render_stack_depth == render_stack.size()) return;
+        render_stack[render_stack_depth++] = source;
+        entered = true;
+    }
+    ~SourceRenderGuard() { if (entered) --render_stack_depth; }
+};
+
+struct SceneListContext {
+    obs_property_t *property;
+    const char *model_name;
+};
+
+bool add_scene_to_list(void *opaque, obs_source_t *source)
+{
+    auto *context = static_cast<SceneListContext *>(opaque);
+    if (!context || !source || obs_source_get_type(source) != OBS_SOURCE_TYPE_SCENE)
+        return true;
+    obs_scene_t *scene = obs_scene_from_source(source);
+    if (scene && context->model_name &&
+        scene_contains_model(scene, context->model_name))
+        return true;
+    const char *name = obs_source_get_name(source);
+    if (name && *name)
+        obs_property_list_add_string(context->property, name, name);
+    return true;
+}
+
 bool reload_obj_clicked(obs_properties_t *, obs_property_t *, void *priv)
 {
     auto *data = static_cast<ModelSource *>(priv);
@@ -2479,6 +2694,18 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
     if (data->camera_fov < 20.0f || data->camera_fov > 100.0f) data->camera_fov = 30.0f;
     data->camera_pan_x = static_cast<float>(obs_data_get_double(settings, "camera_pan_x"));
     data->camera_pan_y = static_cast<float>(obs_data_get_double(settings, "camera_pan_y"));
+    {
+        const char *name = obs_data_get_string(settings, "scene_name");
+        std::lock_guard<std::mutex> lock(data->scene_mutex);
+        data->scene_name = name ? name : "";
+        data->scene_plane_enabled = obs_data_get_bool(settings, "scene_plane_enabled");
+        data->scene_plane_position[0] = static_cast<float>(obs_data_get_double(settings, "scene_plane_x"));
+        data->scene_plane_position[1] = static_cast<float>(obs_data_get_double(settings, "scene_plane_y"));
+        data->scene_plane_position[2] = static_cast<float>(obs_data_get_double(settings, "scene_plane_z"));
+        data->scene_plane_width = static_cast<float>(obs_data_get_double(settings, "scene_plane_width"));
+        data->scene_plane_height = static_cast<float>(obs_data_get_double(settings, "scene_plane_height"));
+        data->scene_plane_yaw = static_cast<float>(obs_data_get_double(settings, "scene_plane_yaw"));
+    }
     data->preview_show_floor = obs_data_get_bool(settings, "preview_show_floor");
     data->rendering_mode.store(static_cast<int>(obs_data_get_int(settings, "rendering_mode")));
     data->camera_height = static_cast<float>(obs_data_get_double(settings, "camera_height"));
@@ -2552,9 +2779,38 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->hotkey_contexts[i] = {data, i};
         data->autorotate_hotkeys[i] = obs_hotkey_register_source(source, hotkey_names[i], hotkey_descriptions[i], autorotate_hotkey, &data->hotkey_contexts[i]);
     }
+    const char *view_names[] = {"obs_3d_model_source.view_1", "obs_3d_model_source.view_2", "obs_3d_model_source.view_3"};
+    const char *view_descriptions[] = {"Recall 3D Model View 1", "Recall 3D Model View 2", "Recall 3D Model View 3"};
+    for (int i = 0; i < 3; ++i) {
+        data->view_hotkey_contexts[i] = {data, i};
+        data->view_hotkeys[i] = obs_hotkey_register_source(source, view_names[i], view_descriptions[i], view_hotkey, &data->view_hotkey_contexts[i]);
+    }
 
     obs_enter_graphics();
     data->target = gs_texrender_create(GS_RGBA, GS_Z24_S8);
+    data->scene_target = gs_texrender_create(GS_RGBA, GS_Z24_S8);
+
+    gs_vb_data *scene_vb = gs_vbdata_create();
+    scene_vb->num = 6;
+    scene_vb->points = static_cast<vec3 *>(bzalloc(sizeof(vec3) * 6));
+    scene_vb->num_tex = 1;
+    scene_vb->tvarray = static_cast<gs_tvertarray *>(bzalloc(sizeof(gs_tvertarray)));
+    scene_vb->tvarray[0].width = 2;
+    scene_vb->tvarray[0].array = bzalloc(sizeof(vec2) * 6);
+    const float plane_positions[6][3] = {
+        {-0.5f,-0.5f,0.0f}, {-0.5f,0.5f,0.0f}, {0.5f,0.5f,0.0f},
+        {-0.5f,-0.5f,0.0f}, {0.5f,0.5f,0.0f}, {0.5f,-0.5f,0.0f}
+    };
+    const float plane_uvs[6][2] = {
+        {0,0}, {0,1}, {1,1}, {0,0}, {1,1}, {1,0}
+    };
+    auto *scene_uv = static_cast<vec2 *>(scene_vb->tvarray[0].array);
+    for (size_t i = 0; i < 6; ++i) {
+        vec3_set(&scene_vb->points[i], plane_positions[i][0], plane_positions[i][1], plane_positions[i][2]);
+        vec2_set(&scene_uv[i], plane_uvs[i][0], plane_uvs[i][1]);
+    }
+    data->scene_plane_vertices = gs_vertexbuffer_create(scene_vb, GS_DUP_BUFFER);
+    gs_vbdata_destroy(scene_vb);
 
 
     char *effect_path = obs_module_file("effects/model.effect");
@@ -2622,6 +2878,13 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_roughness_tex = gs_effect_get_param_by_name(data->effect, "roughness_tex");
         data->param_use_metallic_map = gs_effect_get_param_by_name(data->effect, "use_metallic_map");
         data->param_use_roughness_map = gs_effect_get_param_by_name(data->effect, "use_roughness_map");
+        data->param_scene_tex = gs_effect_get_param_by_name(data->effect, "scene_tex");
+        data->param_scene_plane_width = gs_effect_get_param_by_name(data->effect, "scene_plane_width");
+        data->param_scene_plane_height = gs_effect_get_param_by_name(data->effect, "scene_plane_height");
+        data->param_scene_plane_x = gs_effect_get_param_by_name(data->effect, "scene_plane_x");
+        data->param_scene_plane_y = gs_effect_get_param_by_name(data->effect, "scene_plane_y");
+        data->param_scene_plane_z = gs_effect_get_param_by_name(data->effect, "scene_plane_z");
+        data->param_scene_plane_yaw = gs_effect_get_param_by_name(data->effect, "scene_plane_yaw");
         if (!data->param_target_tex || !data->param_width || !data->param_height ||
             !data->param_scale_x || !data->param_scale_y || !data->param_scale_z ||
             !data->param_position_x || !data->param_position_y || !data->param_position_z ||
@@ -2639,7 +2902,11 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_has_emissive || !data->param_has_shininess || !data->param_has_optical_density ||
             !data->param_has_roughness || !data->param_diffuse_color || !data->param_opacity || !data->param_use_texture ||
             !data->param_metallic || !data->param_roughness || !data->param_metallic_tex ||
-            !data->param_roughness_tex || !data->param_use_metallic_map || !data->param_use_roughness_map) {
+            !data->param_roughness_tex || !data->param_use_metallic_map || !data->param_use_roughness_map ||
+            !data->param_scene_tex || !data->param_scene_plane_width || !data->param_scene_plane_height ||
+            !data->param_scene_plane_x || !data->param_scene_plane_y || !data->param_scene_plane_z ||
+            !data->param_scene_plane_yaw ||
+            !data->scene_target || !data->scene_plane_vertices) {
 
         } else {
 
@@ -2672,6 +2939,11 @@ void source_destroy(void *opaque)
 void source_update(void *opaque, obs_data_t *settings)
 {
     auto *data = static_cast<ModelSource *>(opaque);
+    // Applying a fresh settings state interrupts an in-flight recall. The
+    // three hotkey handler arms its newly captured transition after this call.
+    data->view_transition_active = false;
+    data->view_transition_seconds = std::clamp(
+        obs_data_get_double(settings, "view_transition_seconds"), 0.1, 10.0);
     ensure_light_angles(settings);
     const bool restoring_snapshot = consume_pending_restore(data->source_name);
     const char *path = obs_data_get_string(settings, "obj_path");
@@ -2799,6 +3071,18 @@ void source_update(void *opaque, obs_data_t *settings)
     if (data->camera_fov < 20.0f || data->camera_fov > 100.0f) data->camera_fov = 30.0f;
     data->camera_pan_x = static_cast<float>(obs_data_get_double(settings, "camera_pan_x"));
     data->camera_pan_y = static_cast<float>(obs_data_get_double(settings, "camera_pan_y"));
+    {
+        const char *name = obs_data_get_string(settings, "scene_name");
+        std::lock_guard<std::mutex> lock(data->scene_mutex);
+        data->scene_name = name ? name : "";
+        data->scene_plane_enabled = obs_data_get_bool(settings, "scene_plane_enabled");
+        data->scene_plane_position[0] = static_cast<float>(obs_data_get_double(settings, "scene_plane_x"));
+        data->scene_plane_position[1] = static_cast<float>(obs_data_get_double(settings, "scene_plane_y"));
+        data->scene_plane_position[2] = static_cast<float>(obs_data_get_double(settings, "scene_plane_z"));
+        data->scene_plane_width = static_cast<float>(obs_data_get_double(settings, "scene_plane_width"));
+        data->scene_plane_height = static_cast<float>(obs_data_get_double(settings, "scene_plane_height"));
+        data->scene_plane_yaw = static_cast<float>(obs_data_get_double(settings, "scene_plane_yaw"));
+    }
     data->preview_show_floor = obs_data_get_bool(settings, "preview_show_floor");
     light_direction_from_settings(settings, data->light_direction);
     data->light_intensity = static_cast<float>(obs_data_get_double(settings, "light_intensity"));
@@ -2987,6 +3271,65 @@ void log_lighting_normal_diagnostics(ModelSource *data)
     data->lighting_diagnostics_logged = true;
 }
 
+gs_texture_t *render_selected_scene(ModelSource *data)
+{
+    if (!data || !data->scene_target)
+        return nullptr;
+    std::string scene_name;
+    bool enabled = false;
+    {
+        std::lock_guard<std::mutex> lock(data->scene_mutex);
+        scene_name = data->scene_name;
+        enabled = data->scene_plane_enabled;
+    }
+    if (!enabled || scene_name.empty())
+        return nullptr;
+
+    obs_source_t *scene_source = obs_get_source_by_name(scene_name.c_str());
+    if (!scene_source)
+        return nullptr;
+    if (obs_source_get_type(scene_source) != OBS_SOURCE_TYPE_SCENE ||
+        obs_source_removed(scene_source)) {
+        obs_source_release(scene_source);
+        return nullptr;
+    }
+
+    obs_scene_t *scene = obs_scene_from_source(scene_source);
+    const char *model_name = data->source ? obs_source_get_name(data->source) : nullptr;
+    if (!scene || !model_name || scene_contains_model(scene, model_name)) {
+        obs_source_release(scene_source);
+        return nullptr;
+    }
+
+    const uint32_t scene_width = obs_source_get_width(scene_source);
+    const uint32_t scene_height = obs_source_get_height(scene_source);
+    if (!scene_width || !scene_height || scene_width > 8192 || scene_height > 8192) {
+        obs_source_release(scene_source);
+        return nullptr;
+    }
+
+    gs_texrender_reset(data->scene_target);
+    if (!gs_texrender_begin(data->scene_target, scene_width, scene_height)) {
+        obs_source_release(scene_source);
+        return nullptr;
+    }
+    vec4 clear;
+    vec4_zero(&clear);
+    gs_clear(GS_CLEAR_COLOR | GS_CLEAR_DEPTH, &clear, 0.0f, 0);
+    gs_ortho(0.0f, static_cast<float>(scene_width),
+             0.0f, static_cast<float>(scene_height), -2000.0f, 2000.0f);
+    // Scene output is composited into a freshly cleared transparent RGBA target
+    // each frame. Scene rendering itself remains entirely on the GPU.
+    gs_enable_depth_test(false);
+    gs_blend_state_push();
+    gs_reset_blend_state();
+    obs_source_video_render(scene_source);
+    gs_blend_state_pop();
+    gs_texrender_end(data->scene_target);
+    obs_source_release(scene_source);
+    return gs_texrender_get_texture(data->scene_target);
+}
+
 void source_render(void *opaque, gs_effect_t *)
 {
     auto *data = static_cast<ModelSource *>(opaque);
@@ -2997,13 +3340,40 @@ void source_render(void *opaque, gs_effect_t *)
     // Properties dialog is open, refresh that render at 30 FPS; otherwise keep
     // the cached image indefinitely. The editor and OBS output share this
     // callback, so whichever render call arrives first performs the refresh.
+    SourceRenderGuard render_guard(data);
+    if (!render_guard.entered) return;
     const gs_cull_mode caller_cull_mode = gs_get_cull_mode();
     const auto now = std::chrono::steady_clock::now();
+    const int requested_view = data->pending_view_slot.exchange(-1);
+    if (requested_view >= 0 && requested_view < 3) {
+        obs_data_t *settings = obs_source_get_settings(data->source);
+        if (settings) {
+            if (obs_data_get_bool(settings, ("view" + std::to_string(requested_view + 1) + "_valid").c_str())) {
+                data->view_transition_start = current_view_pose(data);
+                data->view_transition_target = read_view_slot(settings, requested_view);
+                data->view_transition_time = now;
+                data->view_transition_seconds = std::clamp(obs_data_get_double(settings, "view_transition_seconds"), 0.1, 10.0);
+                data->view_transition_active = true;
+            }
+            obs_data_release(settings);
+        }
+    }
     constexpr auto snapshotInterval = std::chrono::milliseconds(33);
     const bool editorOpen = data->properties_open &&
         data->properties_open->load();
     const bool continuousMode = data->rendering_mode.load() == 0;
-    const bool refreshSnapshot = !data->snapshot_valid.load() || continuousMode ||
+    bool liveScene = false;
+    float scene_position[3]{};
+    float scene_plane_width = 0.0f, scene_plane_height = 0.0f, scene_plane_yaw = 0.0f;
+    {
+        std::lock_guard<std::mutex> lock(data->scene_mutex);
+        liveScene = data->scene_plane_enabled && !data->scene_name.empty();
+        std::copy(data->scene_plane_position, data->scene_plane_position + 3, scene_position);
+        scene_plane_width = data->scene_plane_width;
+        scene_plane_height = data->scene_plane_height;
+        scene_plane_yaw = data->scene_plane_yaw;
+    }
+    const bool refreshSnapshot = !data->snapshot_valid.load() || continuousMode || liveScene || data->view_transition_active ||
         (editorOpen && (data->last_snapshot_time.time_since_epoch().count() == 0 ||
          now - data->last_snapshot_time >= snapshotInterval));
     if (!refreshSnapshot) {
@@ -3021,6 +3391,8 @@ void source_render(void *opaque, gs_effect_t *)
         return;
     }
     data->last_snapshot_time = now;
+
+    gs_texture_t *live_scene_texture = render_selected_scene(data);
 
     if (data->has_last_render_time) {
         double elapsed = std::chrono::duration<double>(now - data->last_render_time).count();
@@ -3043,6 +3415,18 @@ void source_render(void *opaque, gs_effect_t *)
             data->orientation = multiply_quaternion(delta, data->orientation);
         }
 
+    }
+    if (data->view_transition_active) {
+        const double elapsed = std::chrono::duration<double>(now - data->view_transition_time).count();
+        const double linear = std::clamp(elapsed / std::max(data->view_transition_seconds, 0.1), 0.0, 1.0);
+        const double eased = linear * linear * (3.0 - 2.0 * linear);
+        apply_view_pose(data, view_pose::interpolate(data->view_transition_start,
+                                                      data->view_transition_target, eased));
+        if (linear >= 1.0) {
+            apply_view_pose(data, data->view_transition_target);
+            data->view_transition_active = false;
+            persist_current_view(data);
+        }
     }
     data->last_render_time = now;
     data->has_last_render_time = true;
@@ -3172,6 +3556,45 @@ void source_render(void *opaque, gs_effect_t *)
             model_pass = true;
         }
     }
+    if (live_scene_texture && data->scene_plane_vertices) {
+        gs_effect_set_texture(data->param_scene_tex, live_scene_texture);
+        gs_effect_set_float(data->param_scene_plane_width, scene_plane_width);
+        gs_effect_set_float(data->param_scene_plane_height, scene_plane_height);
+        gs_effect_set_float(data->param_scene_plane_x, scene_position[0]);
+        gs_effect_set_float(data->param_scene_plane_y, scene_position[1]);
+        gs_effect_set_float(data->param_scene_plane_z, scene_position[2]);
+        gs_effect_set_float(data->param_scene_plane_yaw,
+                            scene_plane_yaw * 0.01745329251994329577f);
+        gs_effect_set_float(data->param_width, static_cast<float>(data->width));
+        gs_effect_set_float(data->param_height, static_cast<float>(data->height));
+        gs_effect_set_float(data->param_camera_orbit_x, data->camera_orbit_x * radians);
+        gs_effect_set_float(data->param_camera_orbit_y, data->camera_orbit_y * radians);
+        gs_effect_set_float(data->param_camera_zoom, data->camera_zoom);
+        gs_effect_set_float(data->param_camera_height, data->camera_height);
+        gs_effect_set_float(data->param_camera_tilt, data->camera_tilt * radians);
+        gs_effect_set_float(data->param_camera_fov, data->camera_fov);
+        gs_effect_set_float(data->param_camera_pan_x, data->camera_pan_x);
+        gs_effect_set_float(data->param_camera_pan_y, data->camera_pan_y);
+        const ModelQuaternion q = normalize_quaternion(data->orientation);
+        vec4 orientation;
+        vec4_set(&orientation, static_cast<float>(q.w), static_cast<float>(q.x),
+                 static_cast<float>(q.y), static_cast<float>(q.z));
+        gs_effect_set_vec4(data->param_model_orientation, &orientation);
+
+        // OBS 28 scene textures are premultiplied by normal scene blending.
+        // Composite that texture with the matching ONE / INVSRCalpha factors.
+        gs_blend_state_push();
+        gs_enable_blending(true);
+        gs_blend_function_separate(GS_BLEND_ONE, GS_BLEND_INVSRCALPHA,
+                                   GS_BLEND_ONE, GS_BLEND_INVSRCALPHA);
+        gs_set_cull_mode(GS_NEITHER);
+        while (gs_effect_loop(data->effect, "ScenePlane")) {
+            gs_load_vertexbuffer(data->scene_plane_vertices);
+            gs_draw(GS_TRIS, 0, 6);
+        }
+        gs_set_cull_mode(GS_BACK);
+        gs_blend_state_pop();
+    }
     data->shader_materials_logged = true;
     draw_perspective_guides(data);
     gs_enable_depth_test(false);
@@ -3210,6 +3633,11 @@ void source_render(void *opaque, gs_effect_t *)
 
     // One-shot GPU readback: establish whether Custom1 wrote visible pixels
     // into the render target before the final Draw pass samples it.
+    // The live-scene path intentionally has no staging/readback. Its target
+    // remains GPU-only; the existing one-shot diagnostic remains available
+    // for ordinary model-only rendering.
+    if (liveScene)
+        data->target_readback_logged = true;
     if (!data->target_readback_logged) {
         if (!data->readback ||
             gs_stagesurface_get_width(data->readback) != data->width ||
@@ -3356,7 +3784,37 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(camera, "camera_fov", "Field of View (°)", 20.0, 100.0, 0.1);
     obs_properties_add_float_slider(camera, "camera_pan_x", "Pan X", -1920.0, 1920.0, 1.0);
     obs_properties_add_float_slider(camera, "camera_pan_y", "Pan Y", -1080.0, 1080.0, 1.0);
+    obs_properties_t *views = obs_properties_create();
+    obs_properties_add_float_slider(views, "view_transition_seconds", "Travel Time (seconds)", 0.1, 10.0, 0.1);
+    const char *view_labels[] = {"View 1", "View 2", "View 3"};
+    for (int i = 0; i < 3; ++i) {
+        if (data) data->view_hotkey_contexts[i] = {data, i};
+        const std::string id = "save_view_" + std::to_string(i + 1);
+        const std::string label = std::string("Store Current as ") + view_labels[i];
+        obs_properties_add_button2(views, id.c_str(), label.c_str(), save_view_clicked,
+                                   data ? &data->view_hotkey_contexts[i] : nullptr);
+    }
+    obs_properties_add_text(views, "view_hotkey_info",
+        "Set the three recall hotkeys in OBS Settings > Hotkeys. Each view stores the current model orientation, position, pan and camera framing.", OBS_TEXT_INFO);
+    obs_properties_add_group(camera, "saved_views", "Saved Views", OBS_GROUP_NORMAL, views);
     obs_properties_add_group(props, "camera_section", "Camera", OBS_GROUP_NORMAL, camera);
+
+    obs_properties_t *scene_plane = obs_properties_create();
+    obs_properties_add_bool(scene_plane, "scene_plane_enabled", "Enable Live Scene Plane");
+    obs_property_t *scene_list = obs_properties_add_list(
+        scene_plane, "scene_name", "OBS Scene", OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_STRING);
+    obs_property_list_add_string(scene_list, "(select a scene)", "");
+    SceneListContext scene_context{scene_list, data ? data->source_name.c_str() : nullptr};
+    obs_enum_scenes(add_scene_to_list, &scene_context);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_x", "Plane X", -50.0, 50.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_y", "Plane Y", -50.0, 50.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_z", "Plane Depth (Z)", -50.0, 50.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_width", "Plane Width", 0.05, 50.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_height", "Plane Height", 0.05, 50.0, 0.01);
+    obs_properties_add_float_slider(scene_plane, "scene_plane_yaw", "Plane Yaw (°)", -180.0, 180.0, 0.1);
+    obs_properties_add_text(scene_plane, "scene_plane_info",
+        "The selected scene is rendered live into a cleared GPU texture. Scenes containing this 3D Model source are excluded to prevent recursion. A renamed or removed scene is ignored until you select it again.", OBS_TEXT_INFO);
+    obs_properties_add_group(props, "scene_plane_group", "Live OBS Scene Plane", OBS_GROUP_NORMAL, scene_plane);
 
     obs_properties_t *guides = obs_properties_create();
     obs_properties_add_bool(guides, "guide_axis_x", "X-axis guides");
@@ -3453,6 +3911,15 @@ void source_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "camera_fov", 30.0);
     obs_data_set_default_double(settings, "camera_pan_x", 0.0);
     obs_data_set_default_double(settings, "camera_pan_y", 0.0);
+    obs_data_set_default_double(settings, "view_transition_seconds", 1.0);
+    obs_data_set_default_bool(settings, "scene_plane_enabled", false);
+    obs_data_set_default_string(settings, "scene_name", "");
+    obs_data_set_default_double(settings, "scene_plane_x", 0.0);
+    obs_data_set_default_double(settings, "scene_plane_y", 0.0);
+    obs_data_set_default_double(settings, "scene_plane_z", -1.0);
+    obs_data_set_default_double(settings, "scene_plane_width", 2.0);
+    obs_data_set_default_double(settings, "scene_plane_height", 1.125);
+    obs_data_set_default_double(settings, "scene_plane_yaw", 0.0);
     obs_data_set_default_bool(settings, "preview_show_floor", false);
     // Match the tested studio-light direction used for new sources.
     obs_data_set_default_double(settings, "light_x", -0.63);

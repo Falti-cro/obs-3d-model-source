@@ -10,6 +10,8 @@ A native Windows x64 OBS Studio source for rendering Wavefront OBJ models.
 - Provides independent X/Y/Z controls for model position, rotation and scale.
 - Supports mouse-driven model rotation and camera interaction directly in the OBS Properties preview, with a 3D gizmo and synchronized controls.
 - Provides camera zoom, height, tilt, field of view and pan controls.
+- Stores three per-instance camera/model views and recalls them with assignable OBS hotkeys using smooth quaternion-based travel.
+- Optionally renders a selected OBS scene as a transparent, perspective-correct 3D plane that follows the model orientation and camera.
 - Supports autorotation on each axis, with adjustable RPM.
 - Uses a white directional light with adjustable direction and intensity.
 - Includes perspective guide lines for the X, Y and Z axes.
@@ -24,18 +26,33 @@ A native Windows x64 OBS Studio source for rendering Wavefront OBJ models.
 
 ## Installation
 
-Download either package from the [latest release](https://github.com/Falti-cro/obs-3d-model-source/releases):
+The studio prototype is a test-only branch. Its build artifacts are available under the branch’s GitHub Actions run; no release or tag is produced. For the existing stable version, download either package from the [latest release](https://github.com/Falti-cro/obs-3d-model-source/releases):
 
 - **OBS-3D-Model-Source-vX.Y.Z.zip** — portable OBS plugin package.
 - **3D-Model-Setup-vX.Y.Z.exe** — Windows installer.
 
-Release versions come from Git tags named `vX.Y.Z`. Non-release builds receive an automatically generated `0.0.0-dev.N` version.
+This test branch builds version 0.3.0 only, without modifying the published version.
 
 Close OBS Studio before installing, run the installer, and restart OBS.
 
 ## Build
 
 The project uses CMake and the OBS Studio 28.1.2 plugin API. GitHub Actions builds the Windows x64 plugin and packages it with Inno Setup.
+
+For a local Windows x64 build, use Visual Studio 2022 and the same OBS 28.1.2 source/dependency tree expected by `CMakeLists.txt`. From the repository root in PowerShell:
+
+```powershell
+git clone --branch 28.1.2 --recurse-submodules https://github.com/obsproject/obs-studio.git obs-sdk
+Set-Location obs-sdk
+./CI/build-windows.ps1 -BuildArch x64 -BuildConfiguration Release
+cmake --install build64 --config Release
+Set-Location ..
+cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.3.0"
+cmake --build build-plugin --config Release
+cmake --install build-plugin --config Release --prefix "$PWD/stage"
+```
+
+The manual scene-plane fixture is in `tests/OBS-SCENE-FIXTURE.md`. The prototype requires a real OBS runtime test; standalone math and static contract tests are not visual verification.
 
 ## License
 

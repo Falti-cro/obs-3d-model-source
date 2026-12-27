@@ -52,6 +52,13 @@ uniform float metallic;
 uniform float roughness;
 uniform float use_metallic_map;
 uniform float use_roughness_map;
+uniform texture2d scene_tex;
+uniform float scene_plane_width;
+uniform float scene_plane_height;
+uniform float scene_plane_x;
+uniform float scene_plane_y;
+uniform float scene_plane_z;
+uniform float scene_plane_yaw;
 
 sampler_state textureSampler {
     Filter = Linear;
@@ -76,6 +83,14 @@ struct ModelOutput {
     float3 view_pos : TEXCOORD1;
 };
 struct ScreenInput {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+struct SceneInput {
+    float4 pos : POSITION;
+    float2 uv : TEXCOORD0;
+};
+struct SceneOutput {
     float4 pos : POSITION;
     float2 uv : TEXCOORD0;
 };
@@ -147,6 +162,45 @@ ModelOutput VSModel(VertexInput v) {
     o.normal = n;
 
     return o;
+}
+
+SceneOutput VSScenePlane(SceneInput v) {
+    SceneOutput o;
+    float c = cos(scene_plane_yaw);
+    float s = sin(scene_plane_yaw);
+    float3 p = float3(v.pos.x * scene_plane_width,
+                      v.pos.y * scene_plane_height, v.pos.z);
+    p = float3(p.x * c + p.z * s, p.y, -p.x * s + p.z * c);
+    p += float3(scene_plane_x, scene_plane_y, scene_plane_z);
+    p *= float3(scale_x, scale_y, scale_z);
+    p = RotateByQuaternion(p, model_orientation);
+
+    float coy = sin(camera_orbit_y), coyc = cos(camera_orbit_y);
+    p = float3(p.x * coyc + p.z * coy, p.y, -p.x * coy + p.z * coyc);
+    float cox = sin(camera_orbit_x), coxc = cos(camera_orbit_x);
+    p = float3(p.x, p.y * coxc - p.z * cox, p.y * cox + p.z * coxc);
+    float st = sin(camera_tilt), ct = cos(camera_tilt);
+    p = float3(p.x, p.y * ct - p.z * st, p.y * st + p.z * ct);
+    p.y -= camera_height;
+    p *= camera_zoom;
+    p.z += position_z;
+
+    float halfFovRadians = camera_fov * 0.00872664625997;
+    float focalLength = (height * 0.5) / max(tan(halfFovRadians), 0.0001);
+    float viewDepth = max(focalLength + p.z, focalLength * 0.1);
+    float perspective = focalLength / viewDepth;
+    p.x = width * 0.5 + position_x + camera_pan_x + p.x * perspective;
+    p.y = height * 0.5 + position_y + camera_pan_y + p.y * perspective;
+    o.pos = mul(float4(p, 1.0), ViewProj);
+    o.uv = float2(v.uv.x, 1.0 - v.uv.y);
+    return o;
+}
+
+float4 PSScenePlane(SceneOutput v) : TARGET {
+    float4 color = scene_tex.Sample(textureSampler, v.uv);
+    if (color.a <= 0.001)
+        discard;
+    return color;
 }
 float DistributionGGX(float NdotH, float a)
 {
@@ -352,5 +406,12 @@ technique Draw {
     pass {
         vertex_shader = VSDefault(v);
         pixel_shader = FXAA(v);
+    }
+}
+
+technique ScenePlane {
+    pass {
+        vertex_shader = VSScenePlane(v);
+        pixel_shader = PSScenePlane(v);
     }
 }
