@@ -46,6 +46,7 @@
 
 #include "obj-loader.hpp"
 #include "view-pose.hpp"
+#include "depth-range.hpp"
 
 namespace {
 void show_message_async(const QString &title, const QString &message, QMessageBox::Icon icon)
@@ -2165,7 +2166,7 @@ void build_guide_edges(ModelSource *data)
     }
 }
 
-void draw_perspective_guides(ModelSource *data)
+void draw_perspective_guides(ModelSource *data, float depth_range)
 {
     if (!data) return;
     bool any_axis = false;
@@ -2190,6 +2191,7 @@ void draw_perspective_guides(ModelSource *data)
     const float ct = std::cos(data->camera_tilt * radians);
     const float focal = (static_cast<float>(data->height) * 0.5f) /
         std::max(std::tan(data->camera_fov * 0.00872664625997f), 0.0001f);
+    const float guide_depth_limit = std::max(1.0f, depth_range - 1.0f);
 
     // Match VSModel in model.effect exactly: quaternion, world-up yaw (Y),
     // orbit pitch (X), then camera tilt (X). Use one transform for guide
@@ -2305,10 +2307,10 @@ void draw_perspective_guides(ModelSource *data)
                 // range; keep the exact 2D endpoint so the guide reaches VP.
                 auto depth_at = [&](float distance, float denominator) {
                     if (std::abs(denominator) < 1.0e-4f)
-                        return std::copysign(1999.0f, (distance * d0) * dz *
+                        return std::copysign(guide_depth_limit, (distance * d0) * dz *
                                              (denominator < 0.0f ? -1.0f : 1.0f));
                     const float t = distance * d0 / denominator;
-                    return std::clamp(view_z + t * dz, -1999.0f, 1999.0f);
+                    return std::clamp(view_z + t * dz, -guide_depth_limit, guide_depth_limit);
                 };
                 const float z0 = depth_at(s0, den0);
                 const float z1 = depth_at(s1, den1);
@@ -3533,8 +3535,21 @@ void source_render(void *opaque, gs_effect_t *)
     vec4 clear;
     vec4_zero(&clear);
     gs_clear(GS_CLEAR_COLOR | GS_CLEAR_DEPTH, &clear, 0.0f, 0);
+    scene_depth::Bounds depth_bounds;
+    depth_bounds.minimum = {{data->model_bounds_min[0], data->model_bounds_min[1], data->model_bounds_min[2]}};
+    depth_bounds.maximum = {{data->model_bounds_max[0], data->model_bounds_max[1], data->model_bounds_max[2]}};
+    depth_bounds.scale = {{data->scale[0], data->scale[1], data->scale[2]}};
+    depth_bounds.zoom = data->camera_zoom;
+    depth_bounds.position_z = data->position[2];
+    depth_bounds.camera_height = data->camera_height;
+    depth_bounds.plane_enabled = liveScene;
+    depth_bounds.plane_position = {{scene_position[0], scene_position[1], scene_position[2]}};
+    depth_bounds.plane_width = scene_plane_width;
+    depth_bounds.plane_height = scene_plane_height;
+    depth_bounds.plane_yaw_degrees = scene_plane_yaw;
+    const float depth_range = static_cast<float>(scene_depth::half_range(depth_bounds));
     gs_ortho(0.0f, static_cast<float>(data->width),
-             0.0f, static_cast<float>(data->height), -2000.0f, 2000.0f);
+             0.0f, static_cast<float>(data->height), -depth_range, depth_range);
     gs_enable_depth_test(true);
     gs_depth_function(GS_GREATER);
     gs_set_cull_mode(GS_BACK);
@@ -3677,7 +3692,7 @@ void source_render(void *opaque, gs_effect_t *)
         gs_blend_state_pop();
     }
     data->shader_materials_logged = true;
-    draw_perspective_guides(data);
+    draw_perspective_guides(data, depth_range);
     gs_enable_depth_test(false);
     gs_set_cull_mode(GS_BACK);
     gs_texrender_end(data->target);

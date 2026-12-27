@@ -24,7 +24,7 @@ jobs:
       - name: Set prototype version
         shell: pwsh
         run: |
-          "PLUGIN_BUILD_VERSION=0.3.4" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PLUGIN_BUILD_VERSION=0.3.5" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # Cache the complete OBS 28.1.2 source checkout, including its
       # pinned recursive submodules. The key is stable for this immutable tag.
@@ -99,7 +99,7 @@ jobs:
       - name: Build plugin
         run: cmake --build build-plugin --config Release
 
-      - name: Run view pose tests
+      - name: Run view pose and depth range tests
         run: ctest --test-dir build-plugin -C Release --output-on-failure
 
       - name: Stage complete OBS plugin package
