@@ -1771,6 +1771,16 @@ bool save_view_clicked(obs_properties_t *, obs_property_t *, void *opaque)
     return false;
 }
 
+void view_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed);
+
+bool recall_view_clicked(obs_properties_t *, obs_property_t *, void *opaque)
+{
+    // Use the same atomic queue as OBS hotkeys. source_render consumes the
+    // request and starts the existing smooth transition from the live pose.
+    view_hotkey(opaque, OBS_INVALID_HOTKEY_ID, nullptr, true);
+    return false;
+}
+
 void view_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed)
 {
     auto *context = static_cast<ModelSource::ViewHotkeyContext *>(opaque);
@@ -3863,6 +3873,11 @@ obs_properties_t *source_properties(void *opaque)
         const std::string id = "save_view_" + std::to_string(i + 1);
         const std::string label = std::string("Store Current as ") + view_labels[i];
         obs_properties_add_button2(views, id.c_str(), label.c_str(), save_view_clicked,
+                                   data ? &data->view_hotkey_contexts[i] : nullptr);
+        const std::string recall_id = "recall_view_" + std::to_string(i + 1);
+        const std::string recall_label = std::string("Recall View ") + std::to_string(i + 1);
+        obs_properties_add_button2(views, recall_id.c_str(), recall_label.c_str(),
+                                   recall_view_clicked,
                                    data ? &data->view_hotkey_contexts[i] : nullptr);
     }
     obs_properties_add_text(views, "view_hotkey_info",

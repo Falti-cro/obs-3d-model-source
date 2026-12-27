@@ -66,6 +66,13 @@ sampler_state textureSampler {
     AddressU = Clamp;
     AddressV = Clamp;
 };
+// OBJ material maps repeat outside the unit UV tile. Screen and live-scene
+// sampling must keep clamped edges, hence a dedicated material sampler.
+sampler_state materialSampler {
+    Filter = Linear;
+    AddressU = Wrap;
+    AddressV = Wrap;
+};
 sampler_state environmentSampler {
     Filter = Linear;
     AddressU = Wrap;
@@ -274,16 +281,16 @@ float3 SampleStudioEnvironment(float3 reflectionDirection, float roughnessValue)
 float4 PSModel(ModelOutput v) : TARGET {
     float4 base_color = diffuse_color;
     if (use_texture > 0.5)
-        base_color *= diffuse_tex.Sample(textureSampler, v.uv);
+        base_color *= diffuse_tex.Sample(materialSampler, v.uv);
 
     // A PBR map supplies the per-pixel value; it must replace, not
     // multiply, the scalar fallback (metallic defaults to zero).
     float metal = saturate(metallic);
     float rough = clamp(roughness, 0.04, 1.0);
     if (use_metallic_map > 0.5)
-        metal = saturate(metallic_tex.Sample(textureSampler, v.uv).r);
+        metal = saturate(metallic_tex.Sample(materialSampler, v.uv).r);
     if (use_roughness_map > 0.5)
-        rough = clamp(roughness_tex.Sample(textureSampler, v.uv).r, 0.04, 1.0);
+        rough = clamp(roughness_tex.Sample(materialSampler, v.uv).r, 0.04, 1.0);
 
     float3 N = normalize(v.normal);
     if (use_normal_map > 0.5) {
@@ -291,7 +298,7 @@ float4 PSModel(ModelOutput v) : TARGET {
         float2 duv1 = ddx(v.uv); float2 duv2 = ddy(v.uv);
         float3 T = normalize(dp1 * duv2.y - dp2 * duv1.y);
         float3 B = normalize(-dp1 * duv2.x + dp2 * duv1.x);
-        float3 tn = normalize(normal_tex.Sample(textureSampler, v.uv).xyz * 2.0 - 1.0);
+        float3 tn = normalize(normal_tex.Sample(materialSampler, v.uv).xyz * 2.0 - 1.0);
         N = normalize(T * tn.x + B * tn.y + N * tn.z);
     }
     float3 V = normalize(float3(0.0, 0.0, 1.0));
