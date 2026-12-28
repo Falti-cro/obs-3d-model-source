@@ -52,7 +52,8 @@ target_include_directories(obs-3d-model-source PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/src")
 target_link_libraries(obs-3d-model-source PRIVATE
   "${OBS_LIBOBS_LIBRARY}"
-  Qt6::Widgets)
+  Qt6::Widgets
+  user32)
 target_compile_definitions(obs-3d-model-source PRIVATE
   WIN32_LEAN_AND_MEAN NOMINMAX
   PLUGIN_BUILD_VERSION="${PLUGIN_BUILD_VERSION}")
@@ -75,4 +76,6 @@ if(BUILD_TESTING)
   add_test(NAME glb-loader-test COMMAND glb-loader-test)
   add_executable(walk-camera-test tests/walk-camera-test.cpp)
   add_test(NAME walk-camera-test COMMAND walk-camera-test)
+  add_executable(walk-input-test tests/walk-input-test.cpp)
+  add_test(NAME walk-input-test COMMAND walk-input-test)
 endif()

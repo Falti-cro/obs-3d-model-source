@@ -19,4 +19,12 @@ assert "p.navigation_mode=data->navigation_mode" in plugin
 assert "put(\"walk_yaw\",p.walk.yaw)" in plugin
 assert "bind_walk_uniforms(data,radians)" in plugin
 assert "if(data->navigation_mode==0) draw_perspective_guides" in plugin
+assert "if(walkMode && !movement_timer_->isActive())startMovementTimer();" in plugin
+assert "GetAsyncKeyState(vk)&0x8000" in plugin
+assert "GetForegroundWindow()==reinterpret_cast<HWND>(dialog->winId())" in plugin
+assert "walk_input::eligible(foregroundProperties()" in plugin
+assert "if(!walkInputEligible())" in plugin
+assert "(!walkMode || active_button_==Qt::NoButton)" in plugin
+assert "physicalDown('W'),physicalDown('A'),physicalDown('S'),physicalDown('D')" in plugin
+assert "walk_input::keepPolling(active_button_!=Qt::NoButton" in plugin
 print("Walk source contracts passed")

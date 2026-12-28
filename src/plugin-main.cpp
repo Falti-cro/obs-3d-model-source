@@ -28,6 +28,7 @@
 #include <QWheelEvent>
 
 #include <QCoreApplication>
+#include <windows.h>
 
 #include <algorithm>
 #include <atomic>
@@ -51,6 +52,7 @@
 #include "view-pose.hpp"
 #include "depth-range.hpp"
 #include "scene-planes.hpp"
+#include "walk-input.hpp"
 
 namespace {
 void show_message_async(const QString &title, const QString &message, QMessageBox::Icon icon)
@@ -950,14 +952,40 @@ protected:
         // Keyboard navigation is local to the preview. Property controls keep
         // their ordinary keyboard input; no new global OBS hotkeys are used.
         const bool walkMode=source_->navigation_mode==1;
-        if (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide) {
+        // OBSQTDisplay is a native window. A native mouse grab can move
+        // keyboard focus away from the Qt widget while the Properties dialog
+        // stays foreground. Do not terminate an active Walk drag on that.
+        if (event->type() == QEvent::Hide ||
+            (event->type() == QEvent::FocusOut &&
+             (!walkMode || active_button_==Qt::NoButton))) {
             finishKeys();
             if(walkMode && active_button_!=Qt::NoButton)finishInteraction();
+        }
+        if (event->type() == QEvent::ShortcutOverride && walkMode) {
+            auto *key=static_cast<QKeyEvent*>(event);
+            if(isMovementKey(key->key()) && walkInputEligible() &&
+               !(key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier))) {
+                key->accept();
+                return true;
+            }
         }
         if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
             auto *key=static_cast<QKeyEvent*>(event);
             const int k=key->key();
-            if(k==Qt::Key_W||k==Qt::Key_A||k==Qt::Key_S||k==Qt::Key_D) {
+            if(isMovementKey(k)) {
+                if(walkMode) {
+                    if(!walkInputEligible() ||
+                       (key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier)))
+                        return QObject::eventFilter(watched,event);
+                    // While captured, Qt can omit both press and release
+                    // events. The timer samples physical WASD independently.
+                    if(event->type()==QEvent::KeyPress && !movement_timer_->isActive()) {
+                        if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
+                        startMovementTimer();
+                        moveCameraKeys();
+                    }
+                    return true;
+                }
                 if(event->type()==QEvent::KeyRelease) {
                     if(!key->isAutoRepeat()) { movement_keys_.erase(k); if(movement_keys_.empty()) finishKeys(); }
                     return true;
@@ -1021,6 +1049,9 @@ protected:
 
             if(!walkMode||!movement_timer_->isActive())begin_slider_edit(source_->source_name);
             obsQtDisplay_->grabMouse();
+            // Start the independent key poll even if no key was held when
+            // the drag began. Keys pressed later must work with capture held.
+            if(walkMode && !movement_timer_->isActive())startMovementTimer();
             return true;
         }
 
@@ -1125,6 +1156,7 @@ protected:
             auto *mouse = static_cast<QMouseEvent *>(event);
             if (mouse->button() == active_button_) {
                 finishInteraction();
+                if(walkMode && foregroundProperties())obsQtDisplay_->setFocus(Qt::MouseFocusReason);
                 return true;
             }
         }
@@ -1169,20 +1201,72 @@ private:
     std::unordered_set<int> movement_keys_;
     std::chrono::steady_clock::time_point last_move_{};
 
+    static bool isMovementKey(int key) {
+        return key==Qt::Key_W||key==Qt::Key_A||key==Qt::Key_S||key==Qt::Key_D;
+    }
+    static bool physicalDown(int vk) {
+        return (GetAsyncKeyState(vk)&0x8000)!=0;
+    }
+    bool foregroundProperties() const {
+        if(!obsQtDisplay_||!obsQtDisplay_->isVisible())return false;
+        QWidget *dialog=obsQtDisplay_->window();
+        return dialog && GetForegroundWindow()==reinterpret_cast<HWND>(dialog->winId());
+    }
+    bool walkInputEligible() const {
+        return walk_input::eligible(foregroundProperties(),
+            obsQtDisplay_ && obsQtDisplay_->hasFocus(),active_button_!=Qt::NoButton);
+    }
+    void startMovementTimer() {
+        last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(33);
+        movement_timer_->start();
+    }
     void finishKeys() {
         if(!movement_timer_||!movement_timer_->isActive())return;
         movement_timer_->stop();movement_keys_.clear();
         if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton)finish_slider_edit(source_->source_name); }
     }
     void moveCameraKeys() {
-        if(!source_||!source_->source||!obsQtDisplay_||!obsQtDisplay_->hasFocus()||!obsQtDisplay_->isVisible()) { finishKeys();return; }
+        if(!source_||!source_->source||!obsQtDisplay_) { finishKeys();return; }
+        const bool walkMode=source_->navigation_mode==1;
+        if(walkMode) {
+            if(!walkInputEligible()) {
+                finishKeys();
+                if(active_button_!=Qt::NoButton)finishInteraction();
+                return;
+            }
+            // Recover from a lost mouse-up (e.g. native capture cancellation).
+            if(active_button_!=Qt::NoButton) {
+                const int vk=active_button_==Qt::LeftButton?VK_LBUTTON:
+                    active_button_==Qt::RightButton?VK_RBUTTON:VK_MBUTTON;
+                if(!physicalDown(vk))finishInteraction();
+            }
+            if(!walkInputEligible()) {finishKeys();return;}
+        } else if(!obsQtDisplay_->hasFocus()||!obsQtDisplay_->isVisible()) {
+            finishKeys();return;
+        }
         const auto now=std::chrono::steady_clock::now();
         const double seconds=std::clamp(std::chrono::duration<double>(now-last_move_).count(),0.0,0.10);
         last_move_=now;
-        const double speed=(QApplication::keyboardModifiers() & Qt::ShiftModifier)?3.0:1.0;
-        const int horizontal=static_cast<int>(movement_keys_.count(Qt::Key_A))-static_cast<int>(movement_keys_.count(Qt::Key_D));
-        const int forward=static_cast<int>(movement_keys_.count(Qt::Key_W))-static_cast<int>(movement_keys_.count(Qt::Key_S));
-        if(!horizontal&&!forward)return;
+        // Poll only the controls of this focused/dragging foreground preview,
+        // never other applications, and never store or log key samples.
+        const bool modified=walkMode && (physicalDown(VK_CONTROL)||physicalDown(VK_MENU)||
+            physicalDown(VK_LWIN)||physicalDown(VK_RWIN));
+        const auto keys=walkMode?walk_input::directions(
+            physicalDown('W'),physicalDown('A'),physicalDown('S'),physicalDown('D'),modified):
+            walk_input::Directions{
+                static_cast<int>(movement_keys_.count(Qt::Key_A))-static_cast<int>(movement_keys_.count(Qt::Key_D)),
+                static_cast<int>(movement_keys_.count(Qt::Key_W))-static_cast<int>(movement_keys_.count(Qt::Key_S))};
+        const double speed=(walkMode?physicalDown(VK_SHIFT):
+            bool(QApplication::keyboardModifiers() & Qt::ShiftModifier))?3.0:1.0;
+        const int horizontal=keys.horizontal,forward=keys.forward;
+        if(!horizontal&&!forward) {
+            // Keep polling throughout the drag, even if all keys are up.
+            // Opposing keys cancel motion without ending a held-key gesture.
+            if(walkMode && !walk_input::keepPolling(active_button_!=Qt::NoButton,
+                physicalDown('W')||physicalDown('A')||physicalDown('S')||physicalDown('D')))
+                finishKeys();
+            return;
+        }
         obs_data_t *settings=obs_source_get_settings(source_->source);
         if(!settings)return;
         if(obs_data_get_int(settings,"navigation_mode")==1) {
