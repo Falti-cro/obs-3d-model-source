@@ -21,6 +21,7 @@
 #include <QDateTime>
 #include <QCursor>
 #include <QImageReader>
+#include <QBuffer>
 #include <QImage>
 #include <QMouseEvent>
 #include <QToolTip>
@@ -46,6 +47,7 @@
 #include <memory>
 
 #include "obj-loader.hpp"
+#include "glb-loader.hpp"
 #include "view-pose.hpp"
 #include "depth-range.hpp"
 #include "scene-planes.hpp"
@@ -260,6 +262,10 @@ struct ModelSource {
     gs_eparam_t *param_ambient_color = nullptr;
     gs_eparam_t *param_specular_color = nullptr;
     gs_eparam_t *param_emissive_color = nullptr;
+    gs_eparam_t *param_emissive_tex = nullptr;
+    gs_eparam_t *param_use_emissive_map = nullptr;
+    gs_eparam_t *param_gltf_alpha_mode = nullptr;
+    gs_eparam_t *param_alpha_cutoff = nullptr;
     gs_eparam_t *param_shininess = nullptr;
     gs_eparam_t *param_optical_density = nullptr;
     gs_eparam_t *param_illumination_model = nullptr;
@@ -296,6 +302,7 @@ struct ModelSource {
         gs_texture_t *normal_texture = nullptr;
         gs_texture_t *metallic_texture = nullptr;
         gs_texture_t *roughness_texture = nullptr;
+        gs_texture_t *emissive_texture = nullptr;
         uint32_t vertex_count = 0;
     };
     std::vector<RenderMaterial> render_materials;
@@ -899,6 +906,10 @@ public:
         : QObject(parent), source_(source), obsQtDisplay_(preview)
     {
         setObjectName(QStringLiteral("3dModelCameraInteractionEventFilter"));
+        if(preview) preview->setFocusPolicy(Qt::StrongFocus);
+        movement_timer_=new QTimer(this);
+        movement_timer_->setInterval(33);
+        connect(movement_timer_,&QTimer::timeout,this,[this]() { moveCameraKeys(); });
     }
 
 protected:
@@ -906,6 +917,33 @@ protected:
     {
         if (watched != obsQtDisplay_ || !obsQtDisplay_ || !source_ || !source_->source)
             return QObject::eventFilter(watched, event);
+
+        // Keyboard navigation is local to the preview. Property controls keep
+        // their ordinary keyboard input; no new global OBS hotkeys are used.
+        if (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide) finishKeys();
+        if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
+            auto *key=static_cast<QKeyEvent*>(event);
+            const int k=key->key();
+            if(k==Qt::Key_W||k==Qt::Key_A||k==Qt::Key_S||k==Qt::Key_D) {
+                if(event->type()==QEvent::KeyRelease) {
+                    if(!key->isAutoRepeat()) { movement_keys_.erase(k); if(movement_keys_.empty()) finishKeys(); }
+                    return true;
+                }
+                if(!obsQtDisplay_->hasFocus() || active_button_!=Qt::NoButton ||
+                   (key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier)))
+                    return QObject::eventFilter(watched,event);
+                if(!key->isAutoRepeat()) {
+                    if(movement_keys_.empty()) {
+                        begin_slider_edit(source_->source_name);
+                        last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(33);
+                        movement_timer_->start();
+                    }
+                    movement_keys_.insert(k);
+                    moveCameraKeys();
+                }
+                return true;
+            }
+        }
 
         if (event->type() == QEvent::MouseButtonPress) {
             auto *mouse = static_cast<QMouseEvent *>(event);
@@ -923,6 +961,8 @@ protected:
             // received here are already in OBSQTDisplay-local coordinates.
             const QPointF localPosition = mouse->position();
 
+            finishKeys();
+            obsQtDisplay_->setFocus(Qt::MouseFocusReason);
             active_button_ = mouse->button();
             last_widget_position_ = localPosition;
             drag_yaw_ = source_->camera_orbit_y;
@@ -1046,6 +1086,7 @@ protected:
             if (!getPreviewImageRect().contains(localPosition) ||
                 wheel->angleDelta().y() == 0)
                 return QObject::eventFilter(watched, event);
+            finishKeys();
             begin_slider_edit(source_->source_name);
             const double factor = std::pow(1.0015, wheel->angleDelta().y());
             const double zoom = std::clamp(
@@ -1059,6 +1100,35 @@ protected:
     }
 
 private:
+    QTimer *movement_timer_=nullptr;
+    std::unordered_set<int> movement_keys_;
+    std::chrono::steady_clock::time_point last_move_{};
+
+    void finishKeys() {
+        if(!movement_timer_||!movement_timer_->isActive())return;
+        movement_timer_->stop();movement_keys_.clear();
+        if(source_) { refreshCameraSliders();finish_slider_edit(source_->source_name); }
+    }
+    void moveCameraKeys() {
+        if(!source_||!source_->source||!obsQtDisplay_||!obsQtDisplay_->hasFocus()||!obsQtDisplay_->isVisible()) { finishKeys();return; }
+        const auto now=std::chrono::steady_clock::now();
+        const double seconds=std::clamp(std::chrono::duration<double>(now-last_move_).count(),0.0,0.10);
+        last_move_=now;
+        const double speed=(QApplication::keyboardModifiers() & Qt::ShiftModifier)?3.0:1.0;
+        const int horizontal=static_cast<int>(movement_keys_.count(Qt::Key_A))-static_cast<int>(movement_keys_.count(Qt::Key_D));
+        const int forward=static_cast<int>(movement_keys_.count(Qt::Key_W))-static_cast<int>(movement_keys_.count(Qt::Key_S));
+        if(!horizontal&&!forward)return;
+        obs_data_t *settings=obs_source_get_settings(source_->source);
+        if(!settings)return;
+        const double width=static_cast<double>(std::max<uint32_t>(1u,source_->width));
+        const double pan=std::clamp(obs_data_get_double(settings,"camera_pan_x")+horizontal*width*0.25*seconds*speed,-width,width);
+        const double zoom=std::clamp(obs_data_get_double(settings,"camera_zoom")*std::exp(forward*seconds*speed*0.9),0.10,5.0);
+        obs_data_set_double(settings,"camera_pan_x",pan);
+        obs_data_set_double(settings,"camera_zoom",zoom);
+        obs_source_update(source_->source,settings);
+        obs_data_release(settings);
+    }
+
     bool isInsideLightGizmo(const QPointF &globalPosition) const
     {
         if (!obsQtDisplay_)
@@ -1120,6 +1190,8 @@ private:
                         setting = "camera_orbit_x";
                     else if (label->text() == QStringLiteral("Orbit Yaw (°)"))
                         setting = "camera_orbit_y";
+                    else if (label->text() == QStringLiteral("Zoom"))
+                        setting = "camera_zoom";
                     else if (label->text() == QStringLiteral("Pan X"))
                         setting = "camera_pan_x";
                     else if (label->text() == QStringLiteral("Pan Y"))
@@ -1890,6 +1962,7 @@ void release_gpu(ModelSource *data)
         if (material.normal_texture) gs_texture_destroy(material.normal_texture);
         if (material.metallic_texture) gs_texture_destroy(material.metallic_texture);
         if (material.roughness_texture) gs_texture_destroy(material.roughness_texture);
+        if (material.emissive_texture) gs_texture_destroy(material.emissive_texture);
     }
     data->render_materials.clear();
     if (data->fallback_texture) { gs_texture_destroy(data->fallback_texture); data->fallback_texture = nullptr; }
@@ -1914,6 +1987,56 @@ void release_gpu(ModelSource *data)
         data->effect = nullptr;
     }
     data->vertex_count = 0;
+}
+
+// Decode GLB image buffers directly, no temporary files. Metallic/roughness
+// use blue/green channels in glTF; split them into the existing scalar maps.
+gs_texture_t *upload_glb_image(const obj::Mesh &mesh, int index, int scalar_channel=-1,
+                               float factor=1.0f, bool normal=false)
+{
+    if(index<0||static_cast<size_t>(index)>=mesh.embedded_images.size()) return nullptr;
+    const auto &bytes=mesh.embedded_images[static_cast<size_t>(index)];
+    if(bytes.empty())return nullptr;
+    if(!std::isfinite(factor))factor=1.0f;
+    factor=std::clamp(factor,0.0f,100.0f);
+    QByteArray encoded=QByteArray::fromRawData(reinterpret_cast<const char*>(bytes.data()),
+                                               static_cast<qsizetype>(bytes.size()));
+    QBuffer buffer(&encoded);
+    if(!buffer.open(QIODevice::ReadOnly))return nullptr;
+    QImageReader reader(&buffer);
+    const QSize size=reader.size();
+    if(!size.isValid()||size.width()>8192||size.height()>8192) {
+        blog(LOG_WARNING,"[3D Model] Embedded GLB image %d exceeds supported dimensions or is invalid",index);
+        return nullptr;
+    }
+    QImage image=reader.read().convertToFormat(QImage::Format_RGBA8888);
+    if(image.isNull()) {
+        blog(LOG_WARNING,"[3D Model] Embedded GLB image %d could not be decoded",index);
+        return nullptr;
+    }
+    if(scalar_channel>=0||normal)for(int y=0;y<image.height();++y) {
+        auto *row=image.scanLine(y);
+        for(int x=0;x<image.width();++x) {
+            auto *p=row+4*x;
+            if(scalar_channel>=0) {
+                const auto v=static_cast<uint8_t>(std::lround(std::clamp(p[scalar_channel]*factor,0.0f,255.0f)));
+                p[0]=p[1]=p[2]=v;p[3]=255;
+            } else if(normal) {
+                float nx=(p[0]/127.5f-1.0f)*factor,ny=(p[1]/127.5f-1.0f)*factor,nz=p[2]/127.5f-1.0f;
+                const float len=std::sqrt(nx*nx+ny*ny+nz*nz);
+                if(len>1e-8f) {nx/=len;ny/=len;nz/=len;}
+                p[0]=static_cast<uint8_t>(std::lround(std::clamp(nx*127.5f+127.5f,0.0f,255.0f)));
+                p[1]=static_cast<uint8_t>(std::lround(std::clamp(ny*127.5f+127.5f,0.0f,255.0f)));
+                p[2]=static_cast<uint8_t>(std::lround(std::clamp(nz*127.5f+127.5f,0.0f,255.0f)));
+                p[3]=255;
+            }
+        }
+    }
+    const uint8_t *pixels[]={image.constBits()};
+    auto *texture=gs_texture_create(static_cast<uint32_t>(image.width()),static_cast<uint32_t>(image.height()),
+                                    GS_RGBA,1,pixels,0);
+    if(!texture)blog(LOG_WARNING,"[3D Model] Embedded GLB image %d GPU upload failed",index);
+    return texture;
 }
 
 bool upload_mesh(ModelSource *data)
@@ -1975,6 +2098,7 @@ bool upload_mesh(ModelSource *data)
                 if (created.normal_texture) gs_texture_destroy(created.normal_texture);
                 if (created.metallic_texture) gs_texture_destroy(created.metallic_texture);
                 if (created.roughness_texture) gs_texture_destroy(created.roughness_texture);
+                if (created.emissive_texture) gs_texture_destroy(created.emissive_texture);
             }
             data->render_materials.clear();
             gs_texture_destroy(data->fallback_texture);
@@ -2010,6 +2134,13 @@ bool upload_mesh(ModelSource *data)
         };
         item.metallic_texture = load_scalar_map(item.material.metallic_map, "Metallic");
         item.roughness_texture = load_scalar_map(item.material.roughness_map, "Roughness");
+        if(item.material.gltf_alpha_mode!=0) {
+            item.texture=upload_glb_image(data->mesh,item.material.base_image);
+            item.normal_texture=upload_glb_image(data->mesh,item.material.normal_image,-1,item.material.normal_scale,true);
+            item.metallic_texture=upload_glb_image(data->mesh,item.material.metallic_roughness_image,2,item.material.metallic);
+            item.roughness_texture=upload_glb_image(data->mesh,item.material.metallic_roughness_image,1,item.material.roughness);
+            item.emissive_texture=upload_glb_image(data->mesh,item.material.emissive_image);
+        }
 
         
         data->render_materials.push_back(std::move(item));
@@ -2466,24 +2597,29 @@ bool load_model(ModelSource *data)
     data->error.clear();
     data->vertex_count = 0;
     if (data->path.empty()) {
-        data->error = "No OBJ file has been selected.";
+        data->error = "No OBJ or GLB file has been selected.";
         return false;
     }
 
 
 
-    if (!obj::load(data->path, data->mesh, data->error)) {
+    const bool is_glb=QFileInfo(QString::fromUtf8(data->path.c_str())).suffix().compare(QStringLiteral("glb"),Qt::CaseInsensitive)==0;
+    if (!(is_glb ? glb::load(data->path,data->mesh,data->error) : obj::load(data->path,data->mesh,data->error))) {
         
         return false;
     }
 
     
 
+    if(is_glb) {
+        blog(LOG_INFO,"[3D Model] GLB: %zu triangles, %zu materials, %zu embedded images",data->mesh.vertices.size()/3,data->mesh.submeshes.size(),data->mesh.embedded_images.size());
+        for(const auto &warning:data->mesh.warnings)blog(LOG_WARNING,"[3D Model] %s",warning.c_str());
+    }
     build_guide_edges(data);
     
 
     if (!upload_mesh(data)) {
-        data->error = "The OBJ was parsed, but its GPU buffers or material textures could not be created.";
+        data->error = "The model was parsed, but its GPU buffers or material textures could not be created.";
         
         return false;
     }
@@ -2500,8 +2636,10 @@ bool reload_model_gpu(ModelSource *data)
     for (auto &material : data->render_materials) {
         if (material.vertex_buffer) gs_vertexbuffer_destroy(material.vertex_buffer);
         if (material.texture) gs_texture_destroy(material.texture);
+        if (material.normal_texture) gs_texture_destroy(material.normal_texture);
         if (material.metallic_texture) gs_texture_destroy(material.metallic_texture);
         if (material.roughness_texture) gs_texture_destroy(material.roughness_texture);
+        if (material.emissive_texture) gs_texture_destroy(material.emissive_texture);
     }
     data->render_materials.clear();
     if (data->fallback_texture) {
@@ -2606,7 +2744,7 @@ bool reload_obj_clicked(obs_properties_t *, obs_property_t *, void *priv)
 
     if (data->mesh.vertices.empty() || data->render_materials.empty()) {
         show_message_async(QStringLiteral("3D Model"),
-            QStringLiteral("No OBJ model is currently loaded.\n\nSelect a valid Model File (OBJ) before using Reload Model."),
+            QStringLiteral("No model is currently loaded.\n\nSelect a valid OBJ or GLB model before using Reload Model."),
             QMessageBox::Warning);
         return false;
     }
@@ -2615,10 +2753,10 @@ bool reload_obj_clicked(obs_properties_t *, obs_property_t *, void *priv)
     const bool loaded = reload_model_gpu(data);
     obs_leave_graphics();
     if (!loaded) {
-        const QString message = QStringLiteral("The OBJ model could not be reloaded.\n\nFile: %1\n\nReason: %2")
+        const QString message = QStringLiteral("The model could not be reloaded.\n\nFile: %1\n\nReason: %2")
             .arg(QString::fromStdString(data->path),
-                 QString::fromStdString(data->error.empty() ? "Unknown OBJ loading error." : data->error));
-        show_message_async(QStringLiteral("3D Model – OBJ Load Error"), message,
+                 QString::fromStdString(data->error.empty() ? "Unknown model loading error." : data->error));
+        show_message_async(QStringLiteral("3D Model – Model Load Error"), message,
                             QMessageBox::Critical);
     }
     return false;
@@ -2937,6 +3075,10 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_ambient_color = gs_effect_get_param_by_name(data->effect, "ambient_color");
         data->param_specular_color = gs_effect_get_param_by_name(data->effect, "specular_color");
         data->param_emissive_color = gs_effect_get_param_by_name(data->effect, "emissive_color");
+        data->param_emissive_tex = gs_effect_get_param_by_name(data->effect, "emissive_tex");
+        data->param_use_emissive_map = gs_effect_get_param_by_name(data->effect, "use_emissive_map");
+        data->param_gltf_alpha_mode = gs_effect_get_param_by_name(data->effect, "gltf_alpha_mode");
+        data->param_alpha_cutoff = gs_effect_get_param_by_name(data->effect, "alpha_cutoff");
         data->param_shininess = gs_effect_get_param_by_name(data->effect, "shininess");
         data->param_optical_density = gs_effect_get_param_by_name(data->effect, "optical_density");
         data->param_illumination_model = gs_effect_get_param_by_name(data->effect, "illumination_model");
@@ -2978,7 +3120,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_environment_tex || !data->param_environment_intensity ||
             !data->param_studio_reflection_intensity || !data->param_use_environment ||
             !data->param_diffuse_tex || !data->param_normal_tex || !data->param_use_normal_map || !data->param_ambient_color || !data->param_specular_color ||
-            !data->param_emissive_color || !data->param_shininess || !data->param_optical_density ||
+            !data->param_emissive_color || !data->param_emissive_tex || !data->param_use_emissive_map ||
+            !data->param_gltf_alpha_mode || !data->param_alpha_cutoff || !data->param_shininess || !data->param_optical_density ||
             !data->param_illumination_model || !data->param_force_lighting || !data->param_has_ambient || !data->param_has_specular ||
             !data->param_has_emissive || !data->param_has_shininess || !data->param_has_optical_density ||
             !data->param_has_roughness || !data->param_diffuse_color || !data->param_opacity || !data->param_use_texture ||
@@ -3357,10 +3500,10 @@ void source_update(void *opaque, obs_data_t *settings)
         const bool loaded = reload_model_gpu(data);
         obs_leave_graphics();
         if (!loaded) {
-            const QString message = QStringLiteral("The selected OBJ model could not be loaded.\n\nFile: %1\n\nReason: %2")
+            const QString message = QStringLiteral("The selected model could not be loaded.\n\nFile: %1\n\nReason: %2")
                 .arg(QString::fromStdString(data->path),
-                     QString::fromStdString(data->error.empty() ? "Unknown OBJ loading error." : data->error));
-            show_message_async(QStringLiteral("3D Model – OBJ Load Error"), message,
+                     QString::fromStdString(data->error.empty() ? "Unknown model loading error." : data->error));
+            show_message_async(QStringLiteral("3D Model – Model Load Error"), message,
                                 QMessageBox::Critical);
         }
     }
@@ -3737,6 +3880,11 @@ void source_render(void *opaque, gs_effect_t *)
         gs_effect_set_vec4(data->param_ambient_color, &ambient_color);
         gs_effect_set_vec4(data->param_specular_color, &specular_color);
         gs_effect_set_vec4(data->param_emissive_color, &emissive_color);
+        gs_effect_set_texture(data->param_emissive_tex, material.emissive_texture ? material.emissive_texture : data->fallback_texture);
+        gs_effect_set_float(data->param_use_emissive_map, material.emissive_texture ? 1.0f : 0.0f);
+        gs_effect_set_float(data->param_gltf_alpha_mode, static_cast<float>(material.material.gltf_alpha_mode));
+        gs_effect_set_float(data->param_alpha_cutoff, material.material.alpha_cutoff);
+        gs_set_cull_mode(material.material.double_sided ? GS_NEITHER : GS_BACK);
         gs_effect_set_float(data->param_shininess, material.material.shininess);
         gs_effect_set_float(data->param_optical_density, material.material.optical_density);
         gs_effect_set_float(data->param_illumination_model, static_cast<float>(material.material.illumination_model));
@@ -3770,6 +3918,7 @@ void source_render(void *opaque, gs_effect_t *)
             model_pass = true;
         }
     }
+    gs_set_cull_mode(GS_BACK);
     // Draw distant centres first for overlapping translucent scene textures.
     // The existing per-pixel depth test still determines desk/model occlusion.
     const auto center_depth = [&](const scene_planes::Plane &p) {
@@ -4094,8 +4243,8 @@ obs_properties_t *source_properties(void *opaque)
     // path controls share the same OBS form alignment.
     obs_properties_t *file_group = obs_properties_create();
     obs_property_t *obj_path = obs_properties_add_path(
-        file_group, "obj_path", "Model File (OBJ)", OBS_PATH_FILE,
-        "Wavefront OBJ (*.obj);;All files (*.*)", nullptr);
+        file_group, "obj_path", "Model File (OBJ / GLB)", OBS_PATH_FILE,
+        "3D models (*.obj *.glb);;Wavefront OBJ (*.obj);;Binary glTF (*.glb);;All files (*.*)", nullptr);
     obs_property_set_modified_callback(obj_path, obj_path_modified);
     // Selecting an unchanged path does not generate an OBS settings update.
     obs_properties_add_button2(file_group, "reload_obj", "Reload Model",

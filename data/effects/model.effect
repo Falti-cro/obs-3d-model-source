@@ -29,6 +29,10 @@ uniform float environment_intensity;
 uniform float studio_reflection_intensity;
 uniform float use_environment;
 uniform texture2d diffuse_tex;
+uniform texture2d emissive_tex;
+uniform float use_emissive_map;
+uniform float gltf_alpha_mode;
+uniform float alpha_cutoff;
 uniform texture2d normal_tex;
 uniform float use_normal_map;
 uniform texture2d metallic_tex;
@@ -295,11 +299,23 @@ float4 PSModel(ModelOutput v) : TARGET {
     float4 base_color = diffuse_color;
     if (use_texture > 0.5)
         base_color *= diffuse_tex.Sample(materialSampler, uv);
+    float out_alpha = base_color.a * opacity;
+    // GLB alpha coverage: keep legacy OBJ behavior untouched (mode 0).
+    if (gltf_alpha_mode > 0.5 && gltf_alpha_mode < 1.5)
+        out_alpha = 1.0;
+    else if (gltf_alpha_mode > 1.5 && gltf_alpha_mode < 2.5) {
+        if (out_alpha < alpha_cutoff) discard;
+        out_alpha = 1.0;
+    } else if (gltf_alpha_mode > 2.5 && out_alpha <= 0.001) {
+        discard;
+    }
     float3 emission = has_emissive > 0.5 ? emissive_color.rgb : float3(0.0, 0.0, 0.0);
+    if (use_emissive_map > 0.5)
+        emission *= emissive_tex.Sample(materialSampler, uv).rgb;
     // MTL illum=0 remains an unlit diffuse/emissive material unless the
     // explicit Force Lighting override is enabled. Do this before PBR work.
     if (illumination_model < 0.5 && force_lighting < 0.5)
-        return float4(base_color.rgb + emission, base_color.a * opacity);
+        return float4(base_color.rgb + emission, out_alpha);
 
     // A PBR map supplies the per-pixel value; it must replace, not
     // multiply, the scalar fallback (metallic defaults to zero).
@@ -387,7 +403,7 @@ float4 PSModel(ModelOutput v) : TARGET {
     // illum 0 is unlit; illum 1 is diffuse-only. Models 2-10 use the
     // common specular PBR approximation; advanced refraction modes are not
     // physically simulated by this real-time renderer.
-    return float4(ambient + direct + environment + emission, base_color.a * opacity);
+    return float4(ambient + direct + environment + emission, out_alpha);
 }
 // Lightweight FXAA-style edge smoothing. This is a single additional
 // pixel-shader pass over the already rendered model texture; it requires no

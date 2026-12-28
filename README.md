@@ -1,10 +1,11 @@
 # 3D Model
 
-A native Windows x64 OBS Studio source for rendering Wavefront OBJ models.
+A native Windows x64 OBS Studio source for rendering Wavefront OBJ and binary glTF (GLB) static models.
 
 ## Features
 
-- Loads OBJ geometry and referenced MTL materials.
+- Loads OBJ geometry and referenced MTL materials, or self-contained GLB 2.0 static models with embedded PNG/JPEG textures and node transforms.
+- In the focused Properties preview, hold W/S to zoom forward/back, A/D for horizontal pan, Shift for faster travel. The existing controls and view hotkeys remain unchanged.
 - Supports diffuse, normal, metallic and roughness texture maps, with perspective-correct interpolation on OBJ geometry and live scene planes.
 - Loads an optional environment map.
 - Provides independent X/Y/Z controls for model position, rotation and scale.
@@ -31,7 +32,11 @@ The studio prototype is a test-only branch. Its build artifacts are available un
 - **OBS-3D-Model-Source-vX.Y.Z.zip** — portable OBS plugin package.
 - **3D-Model-Setup-vX.Y.Z.exe** — Windows installer.
 
-This test branch builds version 0.3.11 without modifying the published version.
+This test branch builds version 0.4.0 without modifying the published version. Last Known Good: [v0.3.11](https://github.com/Falti-cro/obs-3d-model-source/commit/223a32bc312a6a58b6fa62b98ac48609ae11dacf), as confirmed by Andy.
+
+## GLB test scope
+
+The statically imported GLB uses the existing renderer and model bounds. Embedded base-color, normal, packed metallic/roughness and emissive maps, unlit materials, opaque/masked alpha, and double-sided materials are supported. Turn off Force Lighting for baked unlit sets. Basic blended alpha uses the existing depth ordering and is approximate. No animation, skeletal deformation, separate occlusion maps, vertex colors, refraction, GPU instancing, compressed Draco/Meshopt/KTX2, or external image buffers. Secondary maps using a different UV set or transform are skipped with a log warning; wrapping is approximate. Export as an uncompressed self-contained GLB with PNG/JPEG. Parser: [cgltf v1.15](https://github.com/jkuhlmann/cgltf/tree/v1.15), MIT license included in header.
 
 Close OBS Studio before installing, run the installer, and restart OBS.
 
@@ -47,7 +52,7 @@ Set-Location obs-sdk
 ./CI/build-windows.ps1 -BuildArch x64 -BuildConfiguration Release
 cmake --install build64 --config Release
 Set-Location ..
-cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.3.11"
+cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.4.0"
 cmake --build build-plugin --config Release
 cmake --install build-plugin --config Release --prefix "$PWD/stage"
 ```

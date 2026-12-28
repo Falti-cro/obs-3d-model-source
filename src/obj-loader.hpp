@@ -15,6 +15,12 @@ struct Material {
     std::string normal_map;
     std::string metallic_map;
     std::string roughness_map;
+    // Embedded GLB image indices, -1 for no image. OBJ path maps stay unchanged.
+    int base_image = -1, normal_image = -1, metallic_roughness_image = -1, emissive_image = -1;
+    float normal_scale = 1.0f;
+    int gltf_alpha_mode = 0; // 0 legacy OBJ, 1 opaque, 2 mask, 3 blend
+    float alpha_cutoff = 0.5f;
+    bool double_sided = false;
     std::array<float, 3> ambient{0.0f, 0.0f, 0.0f};
     std::array<float, 3> diffuse{1.0f, 1.0f, 1.0f};
     std::array<float, 3> specular{0.0f, 0.0f, 0.0f};
@@ -37,6 +43,8 @@ struct Mesh {
     std::string material_library;
     std::vector<Material> materials;
     std::vector<Submesh> submeshes;
+    std::vector<std::vector<unsigned char>> embedded_images;
+    std::vector<std::string> warnings;
 };
 bool load(const std::string &path, Mesh &mesh, std::string &error);
 }

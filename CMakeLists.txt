@@ -45,7 +45,7 @@ list(PREPEND CMAKE_PREFIX_PATH "${OBS_WINDOWS_DEPS_DIR}")
 find_package(Qt6 6.3.1 EXACT REQUIRED COMPONENTS Widgets)
 
 
-add_library(obs-3d-model-source MODULE src/plugin-main.cpp src/obj-loader.cpp)
+add_library(obs-3d-model-source MODULE src/plugin-main.cpp src/obj-loader.cpp src/glb-loader.cpp)
 target_include_directories(obs-3d-model-source PRIVATE
   "${OBS_SOURCE_INCLUDE_DIR}"
   "${OBS_GENERATED_INCLUDE_DIR}"
@@ -71,4 +71,6 @@ if(BUILD_TESTING)
   add_test(NAME depth-range-test COMMAND depth-range-test)
   add_executable(scene-planes-test tests/scene-planes-test.cpp)
   add_test(NAME scene-planes-test COMMAND scene-planes-test)
+  add_executable(glb-loader-test tests/glb-loader-test.cpp src/glb-loader.cpp)
+  add_test(NAME glb-loader-test COMMAND glb-loader-test)
 endif()

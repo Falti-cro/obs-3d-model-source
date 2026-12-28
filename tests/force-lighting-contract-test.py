@@ -24,7 +24,8 @@ ps = shader[shader.index("float4 PSModel"):shader.index("// Lightweight FXAA")]
 unlit = ps.index("if (illumination_model < 0.5 && force_lighting < 0.5)")
 first_pbr = ps.index("float metal = saturate(metallic)")
 assert unlit < first_pbr
-assert "return float4(base_color.rgb + emission, base_color.a * opacity)" in ps
+assert "return float4(base_color.rgb + emission, out_alpha)" in ps
+assert "float out_alpha = base_color.a * opacity;" in ps
 assert "if (illumination_model < 0.5 && force_lighting < 0.5)" not in ps[first_pbr:]
 
 assert "illumination_model >= 2.0 || force_lighting > 0.5" in ps
