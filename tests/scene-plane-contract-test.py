@@ -51,4 +51,17 @@ for param in ("width", "height", "scale_x", "scale_y", "scale_z", "position_x", 
               "camera_pan_x", "camera_pan_y", "model_orientation", "scene_plane_debug_mode",
               "scene_plane_x", "scene_plane_y", "scene_plane_z", "scene_plane_width", "scene_plane_height", "scene_plane_yaw", "scene_plane_pitch", "scene_plane_roll"):
     assert f"data->param_{param}" in plane_pass, f"ScenePlane did not rebind {param} after technique end"
+assert 'obs_data_set_default_double(settings, key("yaw").c_str(), 180.0)' in plugin
+assert 'p.yaw = read("yaw")' in plugin
+overlay = plugin[plugin.index("class LightDirectionOverlay"):plugin.index("class CameraInteractionEventFilter")]
+assert "setExpanded(false)" in overlay
+assert "setFixedSize(128,28)" in overlay
+assert "static constexpr int expandedSize_=204" in overlay
+assert "static constexpr double instrumentScale_=0.70" in overlay
+assert overlay.count("const double focal=126.0*instrumentScale_") == 2
+assert "if(!expanded_) return" in overlay
+assert "setExpanded(!expanded_)" in overlay
+assert 'toggle_->setText(QStringLiteral("Light instrument"))' in overlay
+assert 'toggle_->setText(QStringLiteral("Hide"))' in overlay
+assert "toggle_->setGeometry(width()-51,height()-28,47,24)" in overlay
 print("scene-plane contract checks passed (static source checks; OBS graphics runtime not exercised)")

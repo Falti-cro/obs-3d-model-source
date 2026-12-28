@@ -6,6 +6,7 @@
 
 #include <QApplication>
 #include <QWidget>
+#include <QPushButton>
 #include <QKeyEvent>
 #include <QSlider>
 #include <QDoubleSpinBox>
@@ -419,22 +420,64 @@ public:
         setAutoFillBackground(false);
         setStyleSheet(QStringLiteral("background: transparent;"));
         setCursor(Qt::ArrowCursor);
-        setFixedSize(291,291);
+        toggle_=new QPushButton(this);
+        toggle_->setFocusPolicy(Qt::NoFocus);
+        toggle_->setCursor(Qt::PointingHandCursor);
+        toggle_->setStyleSheet(QStringLiteral(
+            "QPushButton { background: #24354a; color: white; border: 1px solid #71839a; border-radius: 4px; padding: 3px; }"
+            "QPushButton:hover { background: #395a82; }"));
+        connect(toggle_,&QPushButton::clicked,this,[this]() { setExpanded(!expanded_); });
+        setExpanded(false);
         auto *timer=new QTimer(this);
         connect(timer,&QTimer::timeout,this,[this]() {
-            if(preview_ && preview_->isVisible()) {
-                const QPoint topRight=preview_->mapToGlobal(
-                    QPoint(preview_->width()-width()-8,8));
-                move(topRight);
-            }
-            update();
+            positionOverlay();
+            if(expanded_) update();
         });
         timer->start(33);
+    }
+
+private:
+    // The logical pixel dimensions and projection match 70% of the former
+    // 291-pixel tool. Both visual geometry and ring picking use this factor.
+    static constexpr double instrumentScale_=0.70;
+    static constexpr int expandedSize_=204;
+
+    void positionOverlay() {
+        if(preview_ && preview_->isVisible()) {
+            const QPoint topRight=preview_->mapToGlobal(
+                QPoint(preview_->width()-width()-8,8));
+            if(pos()!=topRight) move(topRight);
+        }
+    }
+
+    void setExpanded(bool expanded) {
+        expanded_=expanded;
+        hoverRing_=Ring::None;
+        setToolTip(QString());
+        setCursor(Qt::ArrowCursor);
+        if(expanded_) {
+            setFixedSize(expandedSize_,expandedSize_);
+            toggle_->setText(QStringLiteral("Hide"));
+            toggle_->setToolTip(QStringLiteral("Collapse light instrument"));
+            toggle_->setGeometry(width()-51,height()-28,47,24);
+        } else {
+            setFixedSize(128,28);
+            toggle_->setText(QStringLiteral("Light instrument"));
+            toggle_->setToolTip(QStringLiteral("Expand light instrument"));
+            toggle_->setGeometry(rect());
+        }
+        positionOverlay();
+        update();
     }
 
 protected:
     void paintEvent(QPaintEvent *) override
     {
+        QPainter painter(this);
+        painter.setCompositionMode(QPainter::CompositionMode_Source);
+        painter.fillRect(rect(),Qt::transparent);
+        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
+        if(!expanded_) return;
         // Derive frame hover from the actual global cursor position. Enter/leave
         // delivery can be unreliable for this translucent overlay above OBS preview.
         mouseInside_ = rect().contains(mapFromGlobal(QCursor::pos()));
@@ -594,7 +637,7 @@ protected:
         const V3 camera=norm({3.4,2.7,4.2});
         const V3 right=norm(cross({0,1,0},camera));
         const V3 up=norm(cross(camera,right));
-        const double focal=126.0;
+        const double focal=126.0*instrumentScale_;
         auto project=[&](V3 p,double &depth) {
             V3 view=p-camera*dot(p,camera);
             depth=dot(p,camera);
@@ -606,15 +649,9 @@ protected:
         // Painter's algorithm: draw distant triangles first, near triangles last.
         std::sort(tris.begin(),tris.end(),[](const Triangle&a,const Triangle&b){return a.depth<b.depth;});
 
-        QPainter painter(this);
         painter.translate(width()*0.5,height()*0.5);
         painter.scale(1.95,1.95);
         painter.translate(-width()*0.5,-height()*0.5);
-        // Explicitly erase the previous frame to transparent. Without this,
-        // translucent child widgets can accumulate old arrow positions.
-        painter.setCompositionMode(QPainter::CompositionMode_Source);
-        painter.fillRect(rect(),Qt::transparent);
-        painter.setCompositionMode(QPainter::CompositionMode_SourceOver);
         painter.setRenderHint(QPainter::Antialiasing,true);
         painter.setRenderHint(QPainter::SmoothPixmapTransform,true);
         for(const auto &t:tris) {
@@ -656,7 +693,7 @@ protected:
         const V3 up=norm(cross(camera,right));
         const double depth=dot(p,camera);
         const double denom=3.0-depth;
-        const double focal=126.0;
+        const double focal=126.0*instrumentScale_;
         const double x=width()*0.5+focal*dot(p,right)/denom;
         const double y=height()*0.54-focal*dot(p,up)/denom;
         return QPointF(width()*0.5+(x-width()*0.5)*1.30,
@@ -680,9 +717,11 @@ protected:
             if(d<best){best=d;parameter=t*180.0/kLightPi;}
         }
         if (distanceSquared) *distanceSquared = best;
-        return best<=36.0*36.0 ? parameter : std::numeric_limits<double>::quiet_NaN();
+        const double tolerance=36.0*instrumentScale_;
+        return best<=tolerance*tolerance ? parameter : std::numeric_limits<double>::quiet_NaN();
     }
     void mousePressEvent(QMouseEvent *event) override {
+        if(!expanded_) { event->accept(); return; }
         // The entire overlay rectangle is an input shield over OBSQTDisplay.
         // Grab even when the pointer misses both rings so no gesture can fall
         // through to the underlying model-orbit/pan interaction.
@@ -732,6 +771,7 @@ protected:
         QWidget::leaveEvent(event);
     }
     void mouseMoveEvent(QMouseEvent *event) override {
+        if(!expanded_) { event->accept(); return; }
         mouseInside_ = rect().contains(event->position().toPoint());
         if(!source_ || !source_->source) { update(); event->accept(); return; }
         if(activeRing_==Ring::None) {
@@ -838,6 +878,8 @@ protected:
     }
 
 private:
+    QPushButton *toggle_=nullptr;
+    bool expanded_=false;
     Ring hoverRing_=Ring::None;
     Ring activeRing_=Ring::None;
     bool mouseInside_=false;
@@ -4212,8 +4254,10 @@ void source_defaults(obs_data_t *settings)
         const auto key = [i](const char *name) { return scene_planes::key(i, name); };
         obs_data_set_default_bool(settings, key("enabled").c_str(), false);
         obs_data_set_default_string(settings, key("name").c_str(), "");
-        for (const auto *name : {"x", "y", "z", "yaw", "pitch", "roll"})
+        for (const auto *name : {"x", "y", "z", "pitch", "roll"})
             obs_data_set_default_double(settings, key(name).c_str(), 0.0);
+        // The default front-facing orientation should read as in the OBS scene.
+        obs_data_set_default_double(settings, key("yaw").c_str(), 180.0);
         obs_data_set_default_int(settings, key("scale_percent").c_str(), 100);
         obs_data_set_default_double(settings, key("width").c_str(), 0.8);
         obs_data_set_default_double(settings, key("height").c_str(), 0.45);

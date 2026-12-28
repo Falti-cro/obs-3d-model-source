@@ -37,7 +37,7 @@ struct Plane {
     bool enabled = false;
     std::array<float, 3> position{};
     float width = 0.8f, height = 0.45f;
-    float yaw = 0.0f, pitch = 0.0f, roll = 0.0f;
+    float yaw = 180.0f, pitch = 0.0f, roll = 0.0f;
     int debug_mode = 0;
 
     bool active() const { return enabled && (!name.empty() || debug_mode == 2); }

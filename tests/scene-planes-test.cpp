@@ -35,6 +35,7 @@ int main()
     const auto min = scaled_dimensions(0.0f, 0.0f, 10);
     check(near(min[0], 0.005f) && near(min[1], 0.005f));
     Plane plane;
+    check(plane.yaw == 180.0f);
     check(!plane.active());
     plane.name = "Presenter";
     check(!plane.active());
