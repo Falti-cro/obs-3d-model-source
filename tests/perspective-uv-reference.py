@@ -8,7 +8,8 @@ for vertex, pixel, end in [
     ("ModelOutput VSModel", "float4 PSModel", "// Lightweight FXAA"),
     ("SceneOutput VSScenePlane", "float4 PSScenePlane", "float DistributionGGX"),
 ]:
-    vs = shader[shader.index(vertex):shader.index("return o;", shader.index(vertex))]
+    vs_end=shader.index("SceneOutput VSScenePlane") if vertex.startswith("ModelOutput") else shader.index("float4 PSScenePlane")
+    vs = shader[shader.index(vertex):vs_end]
     ps = shader[shader.index(pixel):shader.index(end, shader.index(pixel))]
     assert "mul(float4(p, 1.0), ViewProj)" in vs
     assert "float perspective = focalLength / viewDepth;" in vs

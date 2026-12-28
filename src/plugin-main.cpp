@@ -238,6 +238,13 @@ struct ModelSource {
     gs_eparam_t *param_position_y = nullptr;
     gs_eparam_t *param_position_z = nullptr;
     gs_eparam_t *param_model_orientation = nullptr;
+    gs_eparam_t *param_walk_mode = nullptr;
+    gs_eparam_t *param_walk_x = nullptr;
+    gs_eparam_t *param_walk_y = nullptr;
+    gs_eparam_t *param_walk_z = nullptr;
+    gs_eparam_t *param_walk_yaw = nullptr;
+    gs_eparam_t *param_walk_pitch = nullptr;
+    gs_eparam_t *param_walk_fov = nullptr;
     gs_eparam_t *param_camera_orbit_x = nullptr;
     gs_eparam_t *param_camera_orbit_y = nullptr;
     gs_eparam_t *param_camera_zoom = nullptr;
@@ -356,6 +363,8 @@ struct ModelSource {
     double view_transition_seconds = 1.0;
     bool view_transition_active = false;
     std::atomic<int> pending_view_slot{-1};
+    int navigation_mode = 0;
+    walk_camera::Pose walk;
     float camera_orbit_x = 0.0f;
     float camera_orbit_y = 0.0f;
     float camera_zoom = 1.0f;
@@ -392,6 +401,26 @@ struct ModelSource {
 // it is not a bitmap and never enters source_render().
 void begin_slider_edit(const std::string &source_name);
 void finish_slider_edit(const std::string &source_name);
+
+walk_camera::Pose read_walk_settings(obs_data_t *settings) {
+    walk_camera::Pose p;
+    p.position[0]=obs_data_get_double(settings,"walk_x");
+    p.position[1]=obs_data_get_double(settings,"walk_y");
+    p.position[2]=(obs_data_has_user_value(settings,"walk_z")||obs_data_has_default_value(settings,"walk_z"))?obs_data_get_double(settings,"walk_z"):-3.0;
+    p.yaw=obs_data_get_double(settings,"walk_yaw");
+    p.pitch=obs_data_get_double(settings,"walk_pitch");
+    p.fov=obs_data_get_double(settings,"walk_fov");
+    if(p.fov<=0.0)p.fov=60.0;
+    return walk_camera::sanitized(p);
+}
+void write_walk_settings(obs_data_t *settings,const walk_camera::Pose &p) {
+    obs_data_set_double(settings,"walk_x",p.position[0]);
+    obs_data_set_double(settings,"walk_y",p.position[1]);
+    obs_data_set_double(settings,"walk_z",p.position[2]);
+    obs_data_set_double(settings,"walk_yaw",p.yaw);
+    obs_data_set_double(settings,"walk_pitch",p.pitch);
+    obs_data_set_double(settings,"walk_fov",p.fov);
+}
 
 class LightDirectionOverlay final : public QWidget {
     struct V3 {
@@ -920,7 +949,11 @@ protected:
 
         // Keyboard navigation is local to the preview. Property controls keep
         // their ordinary keyboard input; no new global OBS hotkeys are used.
-        if (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide) finishKeys();
+        const bool walkMode=source_->navigation_mode==1;
+        if (event->type() == QEvent::FocusOut || event->type() == QEvent::Hide) {
+            finishKeys();
+            if(walkMode && active_button_!=Qt::NoButton)finishInteraction();
+        }
         if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
             auto *key=static_cast<QKeyEvent*>(event);
             const int k=key->key();
@@ -929,12 +962,12 @@ protected:
                     if(!key->isAutoRepeat()) { movement_keys_.erase(k); if(movement_keys_.empty()) finishKeys(); }
                     return true;
                 }
-                if(!obsQtDisplay_->hasFocus() || active_button_!=Qt::NoButton ||
+                if(!obsQtDisplay_->hasFocus() || (!walkMode && active_button_!=Qt::NoButton) ||
                    (key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier)))
                     return QObject::eventFilter(watched,event);
                 if(!key->isAutoRepeat()) {
                     if(movement_keys_.empty()) {
-                        begin_slider_edit(source_->source_name);
+                        if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
                         last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(33);
                         movement_timer_->start();
                     }
@@ -961,7 +994,7 @@ protected:
             // received here are already in OBSQTDisplay-local coordinates.
             const QPointF localPosition = mouse->position();
 
-            finishKeys();
+            if(!walkMode)finishKeys();
             obsQtDisplay_->setFocus(Qt::MouseFocusReason);
             active_button_ = mouse->button();
             last_widget_position_ = localPosition;
@@ -986,7 +1019,7 @@ protected:
             const double pitchDegreesPerDisplayPixel =
                 85.0 / (0.375 * displayHeight);
 
-            begin_slider_edit(source_->source_name);
+            if(!walkMode||!movement_timer_->isActive())begin_slider_edit(source_->source_name);
             obsQtDisplay_->grabMouse();
             return true;
         }
@@ -995,7 +1028,7 @@ protected:
             auto *mouse = static_cast<QMouseEvent *>(event);
             const bool panning = active_button_ == Qt::RightButton ||
                                  active_button_ == Qt::MiddleButton;
-            if (!panning && isInsideLightGizmo(mouse->globalPosition())) {
+            if (!panning && (!walkMode || active_button_==Qt::NoButton) && isInsideLightGizmo(mouse->globalPosition())) {
                 // Preserve the existing gizmo/orbit interaction. A pan that
                 // began outside the gizmo owns the mouse until release, so
                 // crossing the gizmo cannot swallow part of the pan.
@@ -1022,6 +1055,24 @@ protected:
 
             if (qFuzzyIsNull(widgetDelta.x()) && qFuzzyIsNull(widgetDelta.y()))
                 return true;
+            if(walkMode) {
+                obs_data_t *settings=obs_source_get_settings(source_->source);
+                if(!settings)return true;
+                auto p=read_walk_settings(settings);
+                if(active_button_==Qt::LeftButton) {
+                    p.yaw+=widgetDelta.x()*180.0/std::max(1,obsQtDisplay_->width());
+                    p.pitch-=widgetDelta.y()*90.0/std::max(1,obsQtDisplay_->height());
+                    p=walk_camera::sanitized(p);
+                } else {
+                    // Real camera-local strafe and vertical translation, no image pan.
+                    p=walk_camera::move(p,-widgetDelta.x()*3.0/std::max(1,obsQtDisplay_->width()),0.0,
+                        widgetDelta.y()*3.0/std::max(1,obsQtDisplay_->height()));
+                }
+                write_walk_settings(settings,p);
+                obs_source_update(source_->source,settings);
+                obs_data_release(settings);
+                return true;
+            }
 
             const double imageWidth = static_cast<double>(
                 std::max<uint32_t>(1u, source_->width));
@@ -1086,6 +1137,20 @@ protected:
             if (!getPreviewImageRect().contains(localPosition) ||
                 wheel->angleDelta().y() == 0)
                 return QObject::eventFilter(watched, event);
+            if(walkMode) {
+                const bool standalone=!movement_timer_->isActive()&&active_button_==Qt::NoButton;
+                if(standalone)begin_slider_edit(source_->source_name);
+                if(auto *settings=obs_source_get_settings(source_->source)) {
+                    const double fast=(wheel->modifiers()&Qt::ShiftModifier)?3.0:1.0;
+                    const auto p=walk_camera::move(read_walk_settings(settings),0.0,
+                                      wheel->angleDelta().y()/120.0*0.18*fast,0.0);
+                    write_walk_settings(settings,p);
+                    obs_source_update(source_->source,settings);
+                    obs_data_release(settings);
+                }
+                if(standalone){refreshCameraSliders();finish_slider_edit(source_->source_name);}
+                return true;
+            }
             finishKeys();
             begin_slider_edit(source_->source_name);
             const double factor = std::pow(1.0015, wheel->angleDelta().y());
@@ -1107,7 +1172,7 @@ private:
     void finishKeys() {
         if(!movement_timer_||!movement_timer_->isActive())return;
         movement_timer_->stop();movement_keys_.clear();
-        if(source_) { refreshCameraSliders();finish_slider_edit(source_->source_name); }
+        if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton)finish_slider_edit(source_->source_name); }
     }
     void moveCameraKeys() {
         if(!source_||!source_->source||!obsQtDisplay_||!obsQtDisplay_->hasFocus()||!obsQtDisplay_->isVisible()) { finishKeys();return; }
@@ -1120,6 +1185,15 @@ private:
         if(!horizontal&&!forward)return;
         obs_data_t *settings=obs_source_get_settings(source_->source);
         if(!settings)return;
+        if(obs_data_get_int(settings,"navigation_mode")==1) {
+            const double norm=std::max(1.0,std::hypot(static_cast<double>(horizontal),static_cast<double>(forward)));
+            // Existing Orbit pan's sign is A positive. Walking A is local left.
+            const auto pose=walk_camera::move(read_walk_settings(settings),-horizontal*seconds*speed/norm,forward*seconds*speed/norm,0.0);
+            write_walk_settings(settings,pose);
+            obs_source_update(source_->source,settings);
+            obs_data_release(settings);
+            return;
+        }
         const double width=static_cast<double>(std::max<uint32_t>(1u,source_->width));
         const double pan=std::clamp(obs_data_get_double(settings,"camera_pan_x")+horizontal*width*0.25*seconds*speed,-width,width);
         const double zoom=std::clamp(obs_data_get_double(settings,"camera_zoom")*std::exp(forward*seconds*speed*0.9),0.10,5.0);
@@ -1196,6 +1270,12 @@ private:
                         setting = "camera_pan_x";
                     else if (label->text() == QStringLiteral("Pan Y"))
                         setting = "camera_pan_y";
+                    else if (label->text() == QStringLiteral("Walk X"))setting="walk_x";
+                    else if (label->text() == QStringLiteral("Walk Y (height)"))setting="walk_y";
+                    else if (label->text() == QStringLiteral("Walk Z"))setting="walk_z";
+                    else if (label->text() == QStringLiteral("Walk Yaw (°)"))setting="walk_yaw";
+                    else if (label->text() == QStringLiteral("Walk Pitch (°)"))setting="walk_pitch";
+                    else if (label->text() == QStringLiteral("Walk FOV (°)"))setting="walk_fov";
                     if (!setting)
                         continue;
 
@@ -1252,7 +1332,7 @@ private:
         active_button_ = Qt::NoButton;
         if (obsQtDisplay_ && QWidget::mouseGrabber() == obsQtDisplay_)
             obsQtDisplay_->releaseMouse();
-        finish_slider_edit(sourceName);
+        if(!movement_timer_->isActive())finish_slider_edit(sourceName);
     }
 
     QRectF getPreviewImageRect() const
@@ -1827,6 +1907,8 @@ view_pose::Pose current_view_pose(const ModelSource *data)
     p.zoom = data->camera_zoom;
     p.orbit[0] = data->camera_orbit_x; p.orbit[1] = data->camera_orbit_y;
     p.height = data->camera_height; p.tilt = data->camera_tilt; p.fov = data->camera_fov;
+    p.navigation_mode=data->navigation_mode;
+    p.walk=data->walk;
     return p;
 }
 
@@ -1843,6 +1925,8 @@ void apply_view_pose(ModelSource *data, const view_pose::Pose &p)
     data->camera_height = static_cast<float>(p.height);
     data->camera_tilt = static_cast<float>(p.tilt);
     data->camera_fov = static_cast<float>(p.fov);
+    data->navigation_mode=p.navigation_mode;
+    if(p.navigation_mode==1) data->walk=walk_camera::sanitized(p.walk);
 }
 
 view_pose::Pose read_view_slot(obs_data_t *settings, int slot)
@@ -1857,6 +1941,12 @@ view_pose::Pose read_view_slot(obs_data_t *settings, int slot)
     p.pan[0] = number("panx"); p.pan[1] = number("pany");
     p.zoom = number("zoom"); p.orbit[0] = number("orbitx"); p.orbit[1] = number("orbity");
     p.height = number("height"); p.tilt = number("tilt"); p.fov = number("fov");
+    p.navigation_mode=number("navigation_mode")==1.0?1:0;
+    if(p.navigation_mode==1) {
+        p.walk.position={{number("walk_x"),number("walk_y"),number("walk_z")}};
+        p.walk.yaw=number("walk_yaw");p.walk.pitch=number("walk_pitch");p.walk.fov=number("walk_fov");
+        p.walk=walk_camera::sanitized(p.walk);
+    }
     return p;
 }
 
@@ -1872,6 +1962,9 @@ void write_view_slot(obs_data_t *settings, int slot, const view_pose::Pose &p)
     put("panx", p.pan[0]); put("pany", p.pan[1]); put("zoom", p.zoom);
     put("orbitx", p.orbit[0]); put("orbity", p.orbit[1]);
     put("height", p.height); put("tilt", p.tilt); put("fov", p.fov);
+    put("navigation_mode",p.navigation_mode);
+    put("walk_x",p.walk.position[0]);put("walk_y",p.walk.position[1]);put("walk_z",p.walk.position[2]);
+    put("walk_yaw",p.walk.yaw);put("walk_pitch",p.walk.pitch);put("walk_fov",p.walk.fov);
     obs_data_set_bool(settings, (prefix + "valid").c_str(), true);
 }
 
@@ -1925,6 +2018,8 @@ void persist_current_view(ModelSource *data)
     obs_data_set_double(settings, "camera_height", target.height);
     obs_data_set_double(settings, "camera_tilt", target.tilt);
     obs_data_set_double(settings, "camera_fov", target.fov);
+    obs_data_set_int(settings,"navigation_mode",target.navigation_mode);
+    if(target.navigation_mode==1)write_walk_settings(settings,target.walk);
     // This is the source's retained settings object. Don't schedule a
     // deferred source_update that would cancel or jump a camera flight.
     obs_data_release(settings);
@@ -2842,6 +2937,14 @@ bool reset_camera_view_clicked(obs_properties_t *, obs_property_t *, void *priv)
         return false;
     }
 
+    // Walk has its own reset; it must not change the orbit/model pose.
+    if(obs_data_get_int(settings,"navigation_mode")==1) {
+        write_walk_settings(settings,walk_camera::Pose{});
+        obs_source_update(data->source,settings);
+        obs_data_release(settings);
+        finish_slider_edit(data->source_name);
+        return false;
+    }
     // Restore the source's initial model orientation and camera framing.
     obs_data_set_double(settings, "orientation_w", 0.0);
     obs_data_set_double(settings, "orientation_x", 1.0);
@@ -2919,6 +3022,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
     if (data->camera_fov < 20.0f || data->camera_fov > 100.0f) data->camera_fov = 30.0f;
     data->camera_pan_x = static_cast<float>(obs_data_get_double(settings, "camera_pan_x"));
     data->camera_pan_y = static_cast<float>(obs_data_get_double(settings, "camera_pan_y"));
+    data->navigation_mode=obs_data_get_int(settings,"navigation_mode")==1?1:0;
+    data->walk=read_walk_settings(settings);
     data->edge_softening_pixels.store(static_cast<float>(
         std::clamp(obs_data_get_double(settings, "edge_softening_pixels"), 0.0, 5.0)));
     read_scene_planes(data, settings);
@@ -3051,6 +3156,13 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_position_y = gs_effect_get_param_by_name(data->effect, "position_y");
         data->param_position_z = gs_effect_get_param_by_name(data->effect, "position_z");
         data->param_model_orientation = gs_effect_get_param_by_name(data->effect, "model_orientation");
+        data->param_walk_mode=gs_effect_get_param_by_name(data->effect,"walk_mode");
+        data->param_walk_x=gs_effect_get_param_by_name(data->effect,"walk_x");
+        data->param_walk_y=gs_effect_get_param_by_name(data->effect,"walk_y");
+        data->param_walk_z=gs_effect_get_param_by_name(data->effect,"walk_z");
+        data->param_walk_yaw=gs_effect_get_param_by_name(data->effect,"walk_yaw");
+        data->param_walk_pitch=gs_effect_get_param_by_name(data->effect,"walk_pitch");
+        data->param_walk_fov=gs_effect_get_param_by_name(data->effect,"walk_fov");
         data->param_camera_orbit_x = gs_effect_get_param_by_name(data->effect, "camera_orbit_x");
         data->param_camera_orbit_y = gs_effect_get_param_by_name(data->effect, "camera_orbit_y");
         data->param_camera_zoom = gs_effect_get_param_by_name(data->effect, "camera_zoom");
@@ -3112,6 +3224,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_scale_x || !data->param_scale_y || !data->param_scale_z ||
             !data->param_position_x || !data->param_position_y || !data->param_position_z ||
             !data->param_model_orientation ||
+            !data->param_walk_mode || !data->param_walk_x || !data->param_walk_y || !data->param_walk_z ||
+            !data->param_walk_yaw || !data->param_walk_pitch || !data->param_walk_fov ||
             !data->param_camera_orbit_x || !data->param_camera_orbit_y ||
             !data->param_camera_zoom || !data->param_camera_height || !data->param_camera_tilt ||
             !data->param_camera_fov || !data->param_camera_pan_x || !data->param_camera_pan_y ||
@@ -3301,6 +3415,7 @@ void source_update(void *opaque, obs_data_t *settings)
         obs_data_set_double(settings, "camera_fov", 30.0);
         obs_data_set_double(settings, "camera_pan_x", 0.0);
         obs_data_set_double(settings, "camera_pan_y", 0.0);
+        write_walk_settings(settings,walk_camera::Pose{});
         // Ray-travel direction calibrated from the tested light-gizmo
         // orientation so the default main light points toward the model.
         obs_data_set_double(settings, "light_x", -0.63);
@@ -3375,6 +3490,8 @@ void source_update(void *opaque, obs_data_t *settings)
     if (data->camera_fov < 20.0f || data->camera_fov > 100.0f) data->camera_fov = 30.0f;
     data->camera_pan_x = static_cast<float>(obs_data_get_double(settings, "camera_pan_x"));
     data->camera_pan_y = static_cast<float>(obs_data_get_double(settings, "camera_pan_y"));
+    data->navigation_mode=obs_data_get_int(settings,"navigation_mode")==1?1:0;
+    data->walk=read_walk_settings(settings);
     data->edge_softening_pixels.store(static_cast<float>(
         std::clamp(obs_data_get_double(settings, "edge_softening_pixels"), 0.0, 5.0)));
     read_scene_planes(data, settings);
@@ -3643,8 +3760,18 @@ gs_texture_t *render_selected_scene(ModelSource *data, const std::string &scene_
     return texture;
 }
 
+void bind_walk_uniforms(ModelSource *data,float radians) {
+    gs_effect_set_float(data->param_walk_mode,data->navigation_mode==1?1.0f:0.0f);
+    gs_effect_set_float(data->param_walk_x,static_cast<float>(data->walk.position[0]*walk_camera::world_scale));
+    gs_effect_set_float(data->param_walk_y,static_cast<float>(data->walk.position[1]*walk_camera::world_scale));
+    gs_effect_set_float(data->param_walk_z,static_cast<float>(data->walk.position[2]*walk_camera::world_scale));
+    gs_effect_set_float(data->param_walk_yaw,static_cast<float>(data->walk.yaw*radians));
+    gs_effect_set_float(data->param_walk_pitch,static_cast<float>(data->walk.pitch*radians));
+    gs_effect_set_float(data->param_walk_fov,static_cast<float>(data->walk.fov));
+}
 void bind_shared_model_uniforms(ModelSource *data, float radians, bool force_lighting)
 {
+    bind_walk_uniforms(data,radians);
     gs_effect_set_float(data->param_width, static_cast<float>(data->width));
     gs_effect_set_float(data->param_height, static_cast<float>(data->height));
     gs_effect_set_float(data->param_scale_x, 180.0f * data->scale[0]);
@@ -3709,6 +3836,12 @@ void source_render(void *opaque, gs_effect_t *)
                 data->view_transition_time = now;
                 data->view_transition_seconds = std::clamp(obs_data_get_double(settings, "view_transition_seconds"), 0.1, 10.0);
                 data->view_transition_active = true;
+                if(data->view_transition_start.navigation_mode!=data->view_transition_target.navigation_mode) {
+                    apply_view_pose(data,data->view_transition_target);
+                    data->view_transition_active=false;
+                    data->snapshot_valid.store(false);
+                    persist_current_view(data);
+                }
             }
             obs_data_release(settings);
         }
@@ -3926,6 +4059,10 @@ void source_render(void *opaque, gs_effect_t *)
         float y = p.position[1] * data->scale[1] * 180.0f;
         float z = p.position[2] * data->scale[2] * 180.0f;
         rotate_vector_by_quaternion(x, y, z, data->orientation);
+        if(data->navigation_mode==1) {
+            const auto v=walk_camera::view(data->walk,x+data->position[0],y+data->position[1],z+data->position[2]);
+            return static_cast<float>(-v[2]); // far-to-near in reversed-depth Walk mode
+        }
         const auto rotate_x = [&](float angle) {
             const float c = std::cos(angle), sn = std::sin(angle);
             const float ny = y * c - z * sn;
@@ -3944,6 +4081,7 @@ void source_render(void *opaque, gs_effect_t *)
         return center_depth(a) < center_depth(b);
     });
     for (const auto &plane : planes) {
+        bind_walk_uniforms(data,radians);
         auto it = frame_scenes.find(plane.name);
         gs_texture_t *live_scene_texture = it == frame_scenes.end() ? nullptr : it->second;
         if ((!live_scene_texture && plane.debug_mode != 2) || !data->scene_plane_vertices) continue;
@@ -4004,7 +4142,7 @@ void source_render(void *opaque, gs_effect_t *)
         gs_blend_state_pop();
     }
     data->shader_materials_logged = true;
-    draw_perspective_guides(data, depth_range);
+    if(data->navigation_mode==0) draw_perspective_guides(data, depth_range);
     gs_enable_depth_test(false);
     gs_set_cull_mode(GS_BACK);
     gs_texrender_end(data->target);
@@ -4209,6 +4347,15 @@ bool scene_plane_count_changed(void *priv, obs_properties_t *props, obs_property
         scene_planes::clamp_count(obs_data_get_int(settings, "scene_plane_count")));
 }
 
+bool navigation_mode_changed(obs_properties_t *props,obs_property_t *,obs_data_t *settings) {
+    const bool walk=obs_data_get_int(settings,"navigation_mode")==1;
+    auto *orbit=obs_properties_get(props,"orbit_camera_controls");
+    auto *walking=obs_properties_get(props,"walk_camera_controls");
+    if(orbit)obs_property_set_visible(orbit,!walk);
+    if(walking)obs_property_set_visible(walking,walk);
+    return true;
+}
+
 obs_properties_t *source_properties(void *opaque)
 {
     auto *data = static_cast<ModelSource *>(opaque);
@@ -4256,16 +4403,34 @@ obs_properties_t *source_properties(void *opaque)
     // Camera section: direct mouse orbit plus a reliable return to the
     // initial view. Orbit pitch/yaw remain available for precise adjustments.
     obs_properties_t *camera = obs_properties_create();
+    auto *nav=obs_properties_add_list(camera,"navigation_mode","Navigation Mode",OBS_COMBO_TYPE_LIST,OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(nav,"Orbit (original)",0);
+    obs_property_list_add_int(nav,"Walk (first person)",1);
+    obs_property_set_modified_callback(nav,navigation_mode_changed);
     obs_properties_add_button2(camera, "reset_camera_view", "Reset View",
                                reset_camera_view_clicked, data);
-    obs_properties_add_float_slider(camera, "camera_orbit_x", "Orbit Pitch (°)", -85.0, 85.0, 0.1);
-    obs_properties_add_float_slider(camera, "camera_orbit_y", "Orbit Yaw (°)", -180.0, 180.0, 0.1);
-    obs_properties_add_float_slider(camera, "camera_zoom", "Zoom", 0.10, 5.0, 0.01);
-    obs_properties_add_float_slider(camera, "camera_height", "Camera Height", -500.0, 500.0, 1.0);
-    obs_properties_add_float_slider(camera, "camera_tilt", "Camera Tilt (degrees)", -90.0, 90.0, 0.5);
-    obs_properties_add_float_slider(camera, "camera_fov", "Field of View (°)", 20.0, 100.0, 0.1);
-    obs_properties_add_float_slider(camera, "camera_pan_x", "Pan X", -1920.0, 1920.0, 1.0);
-    obs_properties_add_float_slider(camera, "camera_pan_y", "Pan Y", -1080.0, 1080.0, 1.0);
+    auto *orbit=obs_properties_create();
+    obs_properties_add_float_slider(orbit, "camera_orbit_x", "Orbit Pitch (°)", -85.0, 85.0, 0.1);
+    obs_properties_add_float_slider(orbit, "camera_orbit_y", "Orbit Yaw (°)", -180.0, 180.0, 0.1);
+    obs_properties_add_float_slider(orbit, "camera_zoom", "Zoom", 0.10, 5.0, 0.01);
+    obs_properties_add_float_slider(orbit, "camera_height", "Camera Height", -500.0, 500.0, 1.0);
+    obs_properties_add_float_slider(orbit, "camera_tilt", "Camera Tilt (degrees)", -90.0, 90.0, 0.5);
+    obs_properties_add_float_slider(orbit, "camera_fov", "Field of View (°)", 20.0, 100.0, 0.1);
+    obs_properties_add_float_slider(orbit, "camera_pan_x", "Pan X", -1920.0, 1920.0, 1.0);
+    obs_properties_add_float_slider(orbit, "camera_pan_y", "Pan Y", -1080.0, 1080.0, 1.0);
+    auto *orbit_props=obs_properties_add_group(camera,"orbit_camera_controls","Orbit Camera",OBS_GROUP_NORMAL,orbit);
+    auto *walking=obs_properties_create();
+    obs_properties_add_text(walking,"walk_help","Click preview to focus. WASD moves relative to view, Shift accelerates. Left drag looks around; right/middle drags sideways and up/down; wheel moves forward/back. You can combine keys and mouse. Perspective guides remain available in Orbit mode.",OBS_TEXT_INFO);
+    obs_properties_add_float_slider(walking,"walk_x","Walk X",-30.0,30.0,0.01);
+    obs_properties_add_float_slider(walking,"walk_y","Walk Y (height)",-30.0,30.0,0.01);
+    obs_properties_add_float_slider(walking,"walk_z","Walk Z",-30.0,30.0,0.01);
+    obs_properties_add_float_slider(walking,"walk_yaw","Walk Yaw (°)",-180.0,180.0,0.1);
+    obs_properties_add_float_slider(walking,"walk_pitch","Walk Pitch (°)",-89.0,89.0,0.1);
+    obs_properties_add_float_slider(walking,"walk_fov","Walk FOV (°)",20.0,110.0,0.1);
+    auto *walk_props=obs_properties_add_group(camera,"walk_camera_controls","Walk Camera",OBS_GROUP_NORMAL,walking);
+    const bool walking_selected=data&&data->navigation_mode==1;
+    obs_property_set_visible(orbit_props,!walking_selected);
+    obs_property_set_visible(walk_props,walking_selected);
     obs_properties_t *views = obs_properties_create();
     obs_properties_add_float_slider(views, "view_transition_seconds", "Travel Time (seconds)", 0.1, 10.0, 0.1);
     const char *view_labels[] = {"View 1", "View 2", "View 3"};
@@ -4282,7 +4447,7 @@ obs_properties_t *source_properties(void *opaque)
                                    data ? &data->view_hotkey_contexts[i] : nullptr);
     }
     obs_properties_add_text(views, "view_hotkey_info",
-        "Set the three recall hotkeys in OBS Settings > Hotkeys. Each view stores the current model orientation, position, pan and camera framing.", OBS_TEXT_INFO);
+        "Set the three recall hotkeys in OBS Settings > Hotkeys. Each view stores the model orientation, position and camera mode/pose. Flights within a mode are smooth; switching projection modes is a cut.", OBS_TEXT_INFO);
     obs_properties_add_group(camera, "saved_views", "Saved Views", OBS_GROUP_NORMAL, views);
     obs_properties_add_group(props, "camera_section", "Camera", OBS_GROUP_NORMAL, camera);
 
@@ -4397,6 +4562,13 @@ void source_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "camera_fov", 30.0);
     obs_data_set_default_double(settings, "camera_pan_x", 0.0);
     obs_data_set_default_double(settings, "camera_pan_y", 0.0);
+    obs_data_set_default_int(settings,"navigation_mode",0);
+    obs_data_set_default_double(settings,"walk_x",0.0);
+    obs_data_set_default_double(settings,"walk_y",0.0);
+    obs_data_set_default_double(settings,"walk_z",-3.0);
+    obs_data_set_default_double(settings,"walk_yaw",0.0);
+    obs_data_set_default_double(settings,"walk_pitch",0.0);
+    obs_data_set_default_double(settings,"walk_fov",60.0);
     obs_data_set_default_double(settings, "view_transition_seconds", 1.0);
     obs_data_set_default_int(settings, "scene_plane_count", 1);
     for (size_t i = 0; i < scene_planes::max_count; ++i) {

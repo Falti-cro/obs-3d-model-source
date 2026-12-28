@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include "walk-camera.hpp"
 
 namespace view_pose {
 struct Quaternion { double w = 1.0, x = 0.0, y = 0.0, z = 0.0; };
@@ -14,6 +15,8 @@ struct Pose {
     double height = 0.0;
     double tilt = 0.0;
     double fov = 30.0;
+    int navigation_mode = 0;
+    walk_camera::Pose walk;
 };
 
 inline Quaternion normalized(Quaternion q)
@@ -53,7 +56,11 @@ inline double interpolate_orbit_degrees(double a, double b, double t)
 inline Pose interpolate(const Pose &a, const Pose &b, double t)
 {
     t = std::clamp(t, 0.0, 1.0);
+    // Switching projection modes is a clean cut, not an interpolation between
+    // two incompatible camera models. Within a mode all existing curves hold.
+    if(a.navigation_mode!=b.navigation_mode)return t<1.0?a:b;
     Pose p;
+    p.navigation_mode=a.navigation_mode;
     p.orientation = slerp(a.orientation, b.orientation, t);
     for (int i=0; i<3; ++i) p.position[i] = a.position[i] + (b.position[i]-a.position[i])*t;
     for (int i=0; i<2; ++i) {
@@ -64,6 +71,10 @@ inline Pose interpolate(const Pose &a, const Pose &b, double t)
     p.height = a.height + (b.height-a.height)*t;
     p.tilt = a.tilt + (b.tilt-a.tilt)*t;
     p.fov = a.fov + (b.fov-a.fov)*t;
+    for(int i=0;i<3;++i) p.walk.position[i]=a.walk.position[i]+(b.walk.position[i]-a.walk.position[i])*t;
+    p.walk.yaw=interpolate_orbit_degrees(a.walk.yaw,b.walk.yaw,t);
+    p.walk.pitch=a.walk.pitch+(b.walk.pitch-a.walk.pitch)*t;
+    p.walk.fov=a.walk.fov+(b.walk.fov-a.walk.fov)*t;
     return p;
 }
 } // namespace view_pose

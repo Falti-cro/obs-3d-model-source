@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+from pathlib import Path
+root=Path(__file__).resolve().parents[1]
+shader=(root/"data/effects/model.effect").read_text()
+plugin=(root/"src/plugin-main.cpp").read_text()
+assert "float4 WalkClip(float3 p)" in shader
+assert "nearPlane*(farPlane-p.z)/(farPlane-nearPlane),p.z" in shader
+assert "float nearPlane=2.0;" in shader and "float farPlane=50000.0;" in shader
+assert "o.pos=WalkClip(vp)" in shader and "o.pos=WalkClip(WalkView(p))" in shader
+assert shader.count("o.uv_projective=float3(v.uv.x,1.0-v.uv.y,1.0)")==2
+assert shader.count("o.pos = mul(float4(p, 1.0), ViewProj);")==2
+assert "obs_data_set_default_int(settings,\"navigation_mode\",0)" in plugin
+assert "if(!walkMode)finishKeys()" in plugin
+assert "(!walkMode && active_button_!=Qt::NoButton)" in plugin
+assert "walk_camera::move(read_walk_settings(settings),-horizontal" in plugin
+assert "if(walkMode)" in plugin
+assert "if(!movement_timer_->isActive())finish_slider_edit(sourceName)" in plugin
+assert "p.navigation_mode=data->navigation_mode" in plugin
+assert "put(\"walk_yaw\",p.walk.yaw)" in plugin
+assert "bind_walk_uniforms(data,radians)" in plugin
+assert "if(data->navigation_mode==0) draw_perspective_guides" in plugin
+print("Walk source contracts passed")

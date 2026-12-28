@@ -18,6 +18,13 @@ uniform float camera_tilt;
 uniform float camera_fov;
 uniform float camera_pan_x;
 uniform float camera_pan_y;
+uniform float walk_mode;
+uniform float walk_x;
+uniform float walk_y;
+uniform float walk_z;
+uniform float walk_yaw;
+uniform float walk_pitch;
+uniform float walk_fov;
 uniform float light_x;
 uniform float light_y;
 uniform float light_z;
@@ -125,6 +132,28 @@ float3 RotateByQuaternion(float3 value, float4 orientation)
     return value + orientation.x * t + cross(q, t);
 }
 
+// Walk mode is an independent, genuine perspective camera. D3D11 clips
+// homogeneous triangles against w and 0 <= z <= w, including triangles
+// crossing the near plane. Reversed depth matches GS_GREATER and clear=0.
+float3 WalkRotate(float3 p) {
+    float sy=sin(walk_yaw),cy=cos(walk_yaw);
+    float st=sin(walk_pitch),ct=cos(walk_pitch);
+    float3 q=float3(p.x*cy-p.z*sy,p.y,p.x*sy+p.z*cy);
+    return float3(q.x,q.y*ct+q.z*st,-q.y*st+q.z*ct);
+}
+float3 WalkView(float3 p) {
+    p += float3(position_x-walk_x,position_y+walk_y,position_z-walk_z);
+    return WalkRotate(p);
+}
+float4 WalkClip(float3 p) {
+    float focal=1.0/max(tan(walk_fov*0.00872664625997),0.0001);
+    float aspect=max(width,1.0)/max(height,1.0);
+    float nearPlane=2.0;
+    float farPlane=50000.0;
+    return float4(p.x*focal/aspect,-p.y*focal,
+                  nearPlane*(farPlane-p.z)/(farPlane-nearPlane),p.z);
+}
+
 ModelOutput VSModel(VertexInput v) {
     ModelOutput o;
 
@@ -133,6 +162,18 @@ ModelOutput VSModel(VertexInput v) {
 
     // Apply the persistent quaternion orientation (no Euler singularity).
     p = RotateByQuaternion(p, model_orientation);
+
+    if(walk_mode>0.5) {
+        float3 vp=WalkView(p);
+        o.pos=WalkClip(vp);
+        o.view_pos=vp;
+        // The real clip-space W performs perspective interpolation in hardware.
+        // Keep the existing pixel shader's UV ratio valid by supplying q=1.
+        o.uv_projective=float3(v.uv.x,1.0-v.uv.y,1.0);
+        float3 wn=v.normal/max(float3(scale_x,scale_y,scale_z),float3(0.0001,0.0001,0.0001));
+        o.normal=WalkRotate(RotateByQuaternion(wn,model_orientation));
+        return o;
+    }
 
     // Camera orbit is applied after the model's own rotation. The model stays
     // centered while the view direction changes.
@@ -197,6 +238,11 @@ SceneOutput VSScenePlane(SceneInput v) {
     p += float3(scene_plane_x, scene_plane_y, scene_plane_z);
     p *= float3(scale_x, scale_y, scale_z);
     p = RotateByQuaternion(p, model_orientation);
+    if(walk_mode>0.5) {
+        o.pos=WalkClip(WalkView(p));
+        o.uv_projective=float3(v.uv.x,1.0-v.uv.y,1.0);
+        return o;
+    }
 
     float coy = sin(camera_orbit_y), coyc = cos(camera_orbit_y);
     p = float3(p.x * coyc + p.z * coy, p.y, -p.x * coy + p.z * coyc);
