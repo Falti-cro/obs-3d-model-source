@@ -9,6 +9,12 @@ effect = (root / "data/effects/model.effect").read_text(encoding="utf-8")
 assert 'obs_data_set_default_int(settings, "scene_plane_count", 1)' in plugin
 assert 'scene_planes::key(i, name)' in plugin
 assert 'std::vector<scene_planes::Plane> planes' in plugin
+assert 'obs_properties_add_int_slider(group, key("scale_percent").c_str(), "Plane Scale (%)", 10, 800, 1)' in plugin
+assert 'obs_data_set_default_int(settings, key("scale_percent").c_str(), 100)' in plugin
+assert 'scene_planes::scaled_dimensions(read("width"), read("height")' in plugin
+assert 'p.width = dimensions[0]' in plugin and 'p.height = dimensions[1]' in plugin
+assert 'depth_bounds.plane_width = plane.width' in plugin
+assert 'depth_bounds.plane_height = plane.height' in plugin
 assert 'for (const auto &plane : planes)' in plugin
 assert 'rebuild_scene_plane_groups' in plugin
 assert 'frame_scenes.emplace(name, render_selected_scene(data, name))' in plugin

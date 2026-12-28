@@ -2699,8 +2699,10 @@ void read_scene_planes(ModelSource *data, obs_data_t *settings)
         p.name = name ? name : "";
         p.enabled = obs_data_get_bool(settings, key("enabled").c_str());
         p.position = {{read("x"), read("y"), read("z")}};
-        p.width = std::max(0.05f, read("width"));
-        p.height = std::max(0.05f, read("height"));
+        const auto dimensions = scene_planes::scaled_dimensions(read("width"), read("height"),
+            obs_data_get_int(settings, key("scale_percent").c_str()));
+        p.width = dimensions[0];
+        p.height = dimensions[1];
         p.yaw = read("yaw");
         p.pitch = read("pitch");
         p.roll = read("roll");
@@ -3979,6 +3981,7 @@ void add_scene_plane_group(obs_properties_t *parent, ModelSource *data, size_t i
     obs_properties_add_float_slider(group, key("x").c_str(), "Plane X", -3.0, 3.0, 0.01);
     obs_properties_add_float_slider(group, key("y").c_str(), "Plane Y", -3.0, 3.0, 0.01);
     obs_properties_add_float_slider(group, key("z").c_str(), "Plane Depth (Z)", -3.0, 3.0, 0.01);
+    obs_properties_add_int_slider(group, key("scale_percent").c_str(), "Plane Scale (%)", 10, 800, 1);
     obs_properties_add_float_slider(group, key("width").c_str(), "Plane Width", 0.05, 4.0, 0.01);
     obs_properties_add_float_slider(group, key("height").c_str(), "Plane Height", 0.05, 4.0, 0.01);
     obs_properties_add_float_slider(group, key("yaw").c_str(), "Plane Yaw (°)", -180.0, 180.0, 0.1);
@@ -4211,6 +4214,7 @@ void source_defaults(obs_data_t *settings)
         obs_data_set_default_string(settings, key("name").c_str(), "");
         for (const auto *name : {"x", "y", "z", "yaw", "pitch", "roll"})
             obs_data_set_default_double(settings, key(name).c_str(), 0.0);
+        obs_data_set_default_int(settings, key("scale_percent").c_str(), 100);
         obs_data_set_default_double(settings, key("width").c_str(), 0.8);
         obs_data_set_default_double(settings, key("height").c_str(), 0.45);
         obs_data_set_default_int(settings, key("debug_mode").c_str(), 0);

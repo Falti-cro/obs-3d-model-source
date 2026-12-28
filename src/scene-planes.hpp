@@ -24,6 +24,14 @@ inline std::string key(std::size_t i, const std::string &field)
     return "scene_plane_" + std::to_string(i + 1) + "_" + field;
 }
 
+// The independent width and height settings remain untouched. In absence of
+// the new setting (e.g. a legacy snapshot), zero means the original 100%.
+inline std::array<float, 2> scaled_dimensions(float width, float height, long long percent)
+{
+    const float multiplier = static_cast<float>(std::clamp(percent == 0 ? 100LL : percent, 10LL, 800LL)) / 100.0f;
+    return {{std::max(0.05f, width) * multiplier, std::max(0.05f, height) * multiplier}};
+}
+
 struct Plane {
     std::string name;
     bool enabled = false;

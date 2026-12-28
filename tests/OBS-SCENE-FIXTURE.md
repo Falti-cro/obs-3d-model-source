@@ -12,3 +12,7 @@
 9. Test partly transparent overlap, normal and debug modes independently, and removal or renaming of a selected source without a crash or stale image.
 
 This is a manual fixture recipe. It is not a captured OBS project or a runtime test result.
+
+
+### Uniform plane scale
+On two planes with different aspect ratios, set Plane Scale (%) to 10, 100, 175 and 800. Each must resize independently about its existing center, preserve its aspect ratio, retain the original Width and Height values, and still have correct desk occlusion on existing camera recalls. Reopen OBS and verify persistence; old settings without a scale must render at 100%. Return to 100% and compare prior placement. A source at 800% can legitimately fill the preview.
