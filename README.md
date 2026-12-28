@@ -5,7 +5,7 @@ A native Windows x64 OBS Studio source for rendering Wavefront OBJ models.
 ## Features
 
 - Loads OBJ geometry and referenced MTL materials.
-- Supports diffuse, normal, metallic and roughness texture maps.
+- Supports diffuse, normal, metallic and roughness texture maps, with perspective-correct interpolation on OBJ geometry and live scene planes.
 - Loads an optional environment map.
 - Provides independent X/Y/Z controls for model position, rotation and scale.
 - Supports mouse-driven model rotation and camera interaction directly in the OBS Properties preview, with a 3D gizmo and synchronized controls.
@@ -31,7 +31,7 @@ The studio prototype is a test-only branch. Its build artifacts are available un
 - **OBS-3D-Model-Source-vX.Y.Z.zip** — portable OBS plugin package.
 - **3D-Model-Setup-vX.Y.Z.exe** — Windows installer.
 
-This test branch builds version 0.3.8 without modifying the published version.
+This test branch builds version 0.3.9 without modifying the published version.
 
 Close OBS Studio before installing, run the installer, and restart OBS.
 
@@ -47,7 +47,7 @@ Set-Location obs-sdk
 ./CI/build-windows.ps1 -BuildArch x64 -BuildConfiguration Release
 cmake --install build64 --config Release
 Set-Location ..
-cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.3.8"
+cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.3.9"
 cmake --build build-plugin --config Release
 cmake --install build-plugin --config Release --prefix "$PWD/stage"
 ```

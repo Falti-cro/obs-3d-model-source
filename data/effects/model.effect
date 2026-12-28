@@ -89,7 +89,7 @@ struct VertexInput {
 };
 struct ModelOutput {
     float4 pos : POSITION;
-    float2 uv : TEXCOORD0;
+    float3 uv_projective : TEXCOORD0;
     float3 normal : NORMAL;
     float3 view_pos : TEXCOORD1;
 };
@@ -103,7 +103,7 @@ struct SceneInput {
 };
 struct SceneOutput {
     float4 pos : POSITION;
-    float2 uv : TEXCOORD0;
+    float3 uv_projective : TEXCOORD0;
 };
 
 ScreenInput VSDefault(ScreenInput v) {
@@ -149,11 +149,15 @@ ModelOutput VSModel(VertexInput v) {
     // FOV is expressed in degrees. The focal length is measured in render-target pixels.
     p *= camera_zoom;
     p.z += position_z;
-    o.view_pos = p;
     float halfFovRadians = camera_fov * 0.00872664625997;
     float focalLength = (height * 0.5) / max(tan(halfFovRadians), 0.0001);
     float viewDepth = max(focalLength + p.z, focalLength * 0.1);
     float perspective = focalLength / viewDepth;
+    // The existing projection divides XY before the orthographic ViewProj.
+    // Pass attribute * reciprocal depth and reciprocal depth separately so
+    // raster interpolation is perspective-correct without changing depth,
+    // clipping, camera transforms or projected positions.
+    o.view_pos = p * perspective;
 
     // Convert the perspective-projected point back to the existing pixel-space
     // canvas. Position and pan remain pixel-based; the render target stays 1920x1080.
@@ -161,7 +165,7 @@ ModelOutput VSModel(VertexInput v) {
     p.y = height * 0.5 + position_y + camera_pan_y + p.y * perspective;
 
     o.pos = mul(float4(p, 1.0), ViewProj);
-    o.uv = float2(v.uv.x, 1.0 - v.uv.y);
+    o.uv_projective = float3(v.uv.x * perspective, (1.0 - v.uv.y) * perspective, perspective);
 
     // Rotate normals as well, so lighting follows the transformed model.
     // Correct inverse-transpose handling for non-uniform object scale.
@@ -170,7 +174,7 @@ ModelOutput VSModel(VertexInput v) {
     n = float3(n.x * coyc + n.z * coy, n.y, -n.x * coy + n.z * coyc);
     n = float3(n.x, n.y * coxc - n.z * cox, n.y * cox + n.z * coxc);
     n = float3(n.x, n.y * ct - n.z * st, n.y * st + n.z * ct);
-    o.normal = n;
+    o.normal = n * perspective;
 
     return o;
 }
@@ -207,18 +211,19 @@ SceneOutput VSScenePlane(SceneInput v) {
     p.x = width * 0.5 + position_x + camera_pan_x + p.x * perspective;
     p.y = height * 0.5 + position_y + camera_pan_y + p.y * perspective;
     o.pos = mul(float4(p, 1.0), ViewProj);
-    o.uv = float2(v.uv.x, 1.0 - v.uv.y);
+    o.uv_projective = float3(v.uv.x * perspective, (1.0 - v.uv.y) * perspective, perspective);
     return o;
 }
 
 float4 PSScenePlane(SceneOutput v) : TARGET {
+    float2 uv = v.uv_projective.xy / v.uv_projective.z;
     // Explicit calibration grid separates geometry from live texture capture.
     if (scene_plane_debug_mode > 1.5 && scene_plane_debug_mode < 2.5) {
-        float checker = fmod(floor(v.uv.x * 8.0) + floor(v.uv.y * 8.0), 2.0);
+        float checker = fmod(floor(uv.x * 8.0) + floor(uv.y * 8.0), 2.0);
         float3 rgb = lerp(float3(1.0, 0.05, 0.55), float3(0.05, 1.0, 0.6), checker);
         return float4(rgb, 1.0);
     }
-    float4 color = scene_tex.Sample(textureSampler, v.uv);
+    float4 color = scene_tex.Sample(textureSampler, uv);
     if (scene_plane_debug_mode > 2.5) return float4(color.rgb, 1.0);
     if (color.a <= 0.001)
         discard;
@@ -286,9 +291,10 @@ float3 SampleStudioEnvironment(float3 reflectionDirection, float roughnessValue)
 }
 
 float4 PSModel(ModelOutput v) : TARGET {
+    float2 uv = v.uv_projective.xy / v.uv_projective.z;
     float4 base_color = diffuse_color;
     if (use_texture > 0.5)
-        base_color *= diffuse_tex.Sample(materialSampler, v.uv);
+        base_color *= diffuse_tex.Sample(materialSampler, uv);
     float3 emission = has_emissive > 0.5 ? emissive_color.rgb : float3(0.0, 0.0, 0.0);
     // MTL illum=0 remains an unlit diffuse/emissive material unless the
     // explicit Force Lighting override is enabled. Do this before PBR work.
@@ -300,17 +306,18 @@ float4 PSModel(ModelOutput v) : TARGET {
     float metal = saturate(metallic);
     float rough = clamp(roughness, 0.04, 1.0);
     if (use_metallic_map > 0.5)
-        metal = saturate(metallic_tex.Sample(materialSampler, v.uv).r);
+        metal = saturate(metallic_tex.Sample(materialSampler, uv).r);
     if (use_roughness_map > 0.5)
-        rough = clamp(roughness_tex.Sample(materialSampler, v.uv).r, 0.04, 1.0);
+        rough = clamp(roughness_tex.Sample(materialSampler, uv).r, 0.04, 1.0);
 
     float3 N = normalize(v.normal);
     if (use_normal_map > 0.5) {
-        float3 dp1 = ddx(v.view_pos); float3 dp2 = ddy(v.view_pos);
-        float2 duv1 = ddx(v.uv); float2 duv2 = ddy(v.uv);
+        float3 view_pos = v.view_pos / v.uv_projective.z;
+        float3 dp1 = ddx(view_pos); float3 dp2 = ddy(view_pos);
+        float2 duv1 = ddx(uv); float2 duv2 = ddy(uv);
         float3 T = normalize(dp1 * duv2.y - dp2 * duv1.y);
         float3 B = normalize(-dp1 * duv2.x + dp2 * duv1.x);
-        float3 tn = normalize(normal_tex.Sample(materialSampler, v.uv).xyz * 2.0 - 1.0);
+        float3 tn = normalize(normal_tex.Sample(materialSampler, uv).xyz * 2.0 - 1.0);
         N = normalize(T * tn.x + B * tn.y + N * tn.z);
     }
     float3 V = normalize(float3(0.0, 0.0, 1.0));
