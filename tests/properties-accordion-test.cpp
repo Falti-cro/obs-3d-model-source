@@ -3,6 +3,10 @@
 #include <QCheckBox>
 #include <cstdlib>
 #include <iostream>
+#ifdef _WIN32
+#include <windows.h>
+#include <stdlib.h>
+#endif
 
 static void check(bool passed,const char *message) {
     if(!passed){std::cerr<<message<<'\n';std::exit(1);}
@@ -13,6 +17,10 @@ static QToolButton *header(QWidget &root,const QString &title) {
     return nullptr;
 }
 int main(int argc,char **argv) {
+    #ifdef _WIN32
+    SetErrorMode(SEM_FAILCRITICALERRORS|SEM_NOGPFAULTERRORBOX|SEM_NOOPENFILEERRORBOX);
+    _set_abort_behavior(0,_WRITE_ABORT_MSG|_CALL_REPORTFAULT);
+    #endif
     QApplication app(argc,argv);
     using namespace properties_ui;
     auto state=std::make_shared<AccordionState>();

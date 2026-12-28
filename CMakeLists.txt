@@ -82,6 +82,7 @@ if(BUILD_TESTING)
   target_link_libraries(properties-accordion-test PRIVATE Qt6::Widgets)
   add_test(NAME properties-accordion-test COMMAND properties-accordion-test)
   set_tests_properties(properties-accordion-test PROPERTIES
-    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${OBS_WINDOWS_DEPS_DIR}/plugins"
+    TIMEOUT 45
+    ENVIRONMENT "QT_QPA_PLATFORM=windows;QT_QPA_PLATFORM_PLUGIN_PATH=${OBS_WINDOWS_DEPS_DIR}/plugins/platforms;QT_PLUGIN_PATH=${OBS_WINDOWS_DEPS_DIR}/plugins;QT_DEBUG_PLUGINS=1"
     ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Widgets>")
 endif()

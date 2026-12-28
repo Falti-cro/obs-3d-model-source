@@ -99,7 +99,8 @@ jobs:
       - name: Build plugin
         run: cmake --build build-plugin --config Release
 
-      - name: Run view pose and depth range tests
+      - name: Run view pose, depth range and Properties UI tests
+        timeout-minutes: 3
         run: ctest --test-dir build-plugin -C Release --output-on-failure
 
       - name: Check renderer source contracts
