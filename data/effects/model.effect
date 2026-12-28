@@ -60,6 +60,8 @@ uniform float scene_plane_x;
 uniform float scene_plane_y;
 uniform float scene_plane_z;
 uniform float scene_plane_yaw;
+uniform float scene_plane_pitch;
+uniform float scene_plane_roll;
 uniform float scene_plane_debug_mode;
 
 sampler_state textureSampler {
@@ -180,6 +182,10 @@ SceneOutput VSScenePlane(SceneInput v) {
     float3 p = float3(v.pos.x * scene_plane_width,
                       v.pos.y * scene_plane_height, v.pos.z);
     p = float3(p.x * c + p.z * s, p.y, -p.x * s + p.z * c);
+    float cp = cos(scene_plane_pitch), sp = sin(scene_plane_pitch);
+    p = float3(p.x, p.y * cp - p.z * sp, p.y * sp + p.z * cp);
+    float cr = cos(scene_plane_roll), sr = sin(scene_plane_roll);
+    p = float3(p.x * cr - p.y * sr, p.x * sr + p.y * cr, p.z);
     p += float3(scene_plane_x, scene_plane_y, scene_plane_z);
     p *= float3(scale_x, scale_y, scale_z);
     p = RotateByQuaternion(p, model_orientation);

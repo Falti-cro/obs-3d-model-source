@@ -11,11 +11,11 @@ A native Windows x64 OBS Studio source for rendering Wavefront OBJ models.
 - Supports mouse-driven model rotation and camera interaction directly in the OBS Properties preview, with a 3D gizmo and synchronized controls.
 - Provides camera zoom, height, tilt, field of view and pan controls.
 - Stores three per-instance camera/model views and recalls them with assignable OBS hotkeys using smooth quaternion-based travel.
-- Optionally renders a selected OBS scene as a transparent, perspective-correct 3D plane that follows the model orientation and camera.
+- Supports a dynamic list of live OBS scene planes (0–32 per source). Each has independent scene selection, XYZ placement, width/height and yaw/pitch/roll, with shared camera perspective and depth occlusion. Reusing the same scene on multiple planes captures it only once per frame. Existing single-plane settings are retained as Plane 1.
 - Supports autorotation on each axis, with adjustable RPM.
 - Uses a white directional light with adjustable direction and intensity.
 - Includes perspective guide lines for the X, Y and Z axes.
-- Supports Continuous Rendering (live 3D) and Static Snapshot (low GPU usage). In Static Snapshot mode, the preview updates while the Properties window is open; when it closes, OBS keeps the last rendered image and 3D rendering pauses until the window is opened again or a setting changes.
+- Supports Continuous Rendering (live 3D) and Static Snapshot (low GPU usage). In Static Snapshot mode, the preview updates while the Properties window is open; when it closes, OBS keeps the last rendered image and 3D rendering pauses until the window is opened again or a setting changes. An active live scene plane keeps the renderer updating so its contents remain live.
 - Saves the current model snapshot as a PNG file.
 - Renders with transparency into OBS.
 
@@ -31,7 +31,7 @@ The studio prototype is a test-only branch. Its build artifacts are available un
 - **OBS-3D-Model-Source-vX.Y.Z.zip** — portable OBS plugin package.
 - **3D-Model-Setup-vX.Y.Z.exe** — Windows installer.
 
-This test branch builds version 0.3.0 only, without modifying the published version.
+This test branch builds version 0.3.8 without modifying the published version.
 
 Close OBS Studio before installing, run the installer, and restart OBS.
 
@@ -47,7 +47,7 @@ Set-Location obs-sdk
 ./CI/build-windows.ps1 -BuildArch x64 -BuildConfiguration Release
 cmake --install build64 --config Release
 Set-Location ..
-cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.3.0"
+cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.3.8"
 cmake --build build-plugin --config Release
 cmake --install build-plugin --config Release --prefix "$PWD/stage"
 ```

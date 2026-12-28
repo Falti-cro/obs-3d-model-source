@@ -48,6 +48,19 @@ int main()
     b.zoom = 5.0;
     check(scene_depth::half_range(b) > 18000.0);
 
+    // Pitch and roll must bound every rotated plane corner under anisotropic scale.
+    b.plane_yaw_degrees = 0.0;
+    b.plane_width = 0.1;
+    b.plane_height = 4.0;
+    b.plane_pitch_degrees = 90.0;
+    check(scene_depth::half_range(b) > 18000.0);
+    b.plane_pitch_degrees = 0.0;
+    b.plane_width = 4.0;
+    b.plane_height = 0.1;
+    b.plane_roll_degrees = 90.0;
+    b.scale = {{0.2, 10.0, 0.2}};
+    check(scene_depth::half_range(b) > 18000.0);
+
     // A symmetric wider ortho range remains monotonic, preserving the same
     // GREATER depth ordering used by model, plane and guide draws.
     const double range = scene_depth::half_range(b);
