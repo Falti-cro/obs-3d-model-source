@@ -32,4 +32,17 @@ assert "source_->navigation_mode!=1" in key_tick
 assert 'obs_data_get_int(settings,"navigation_mode")!=1' in key_tick
 assert "camera_zoom" not in key_tick and "camera_pan_x" not in key_tick
 assert "movement_keys_" not in plugin
+selector=plugin.split("class NavigationModeOverlay final",1)[1].split("// Handles camera gestures",1)[0]
+assert 'setWindowFlags(Qt::Tool|Qt::FramelessWindowHint|Qt::WindowDoesNotAcceptFocus)' in selector
+assert 'setAttribute(Qt::WA_ShowWithoutActivating)' in selector
+assert 'QPoint offset(8,8)' in selector
+assert 'obs_weak_source_get_source(weak_)' in selector
+assert 'obs_weak_source_release(weak_)' in selector
+assert 'obs_data_set_int(settings,"navigation_mode",mode)' in selector
+assert selector.count("obs_data_set_")==1
+assert "obs_source_update_properties(source)" in selector
+assert "nativeModeDiffers(mode)" in selector
+assert "new NavigationModeOverlay(source->source,display,dialog)" in plugin
+assert "isInsideNavigationSwitch(mouse->globalPosition())" in plugin
+assert 'walking_selected=obs_data_get_int(settings,"navigation_mode")==1' in plugin
 print("Walk source contracts passed")

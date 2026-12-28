@@ -7,6 +7,7 @@
 #include <QApplication>
 #include <QWidget>
 #include <QPushButton>
+#include <QComboBox>
 #include <QKeyEvent>
 #include <QSlider>
 #include <QDoubleSpinBox>
@@ -928,6 +929,126 @@ private:
     QPointer<QWidget> preview_;
 };
 
+// Properties-only two-button navigation selector. Like the light instrument,
+ // use an owned, non-activating tool window over the native OBSQTDisplay.
+class NavigationModeOverlay final : public QWidget {
+public:
+    NavigationModeOverlay(obs_source_t *source,QWidget *preview,QWidget *dialog)
+        :QWidget(dialog),weak_(source?obs_source_get_weak_source(source):nullptr),preview_(preview) {
+        setObjectName(QStringLiteral("3dModelNavigationModeOverlay"));
+        setWindowFlags(Qt::Tool|Qt::FramelessWindowHint|Qt::WindowDoesNotAcceptFocus);
+        setAttribute(Qt::WA_ShowWithoutActivating);
+        setFixedSize(132,28);
+        setStyleSheet(QStringLiteral(
+            "QPushButton { background: #24354a; color: #d7dfe9; border: 1px solid #71839a; padding: 3px; }"
+            "QPushButton:hover { background: #395a82; color: white; }"
+            "QPushButton:checked { background: #367cc1; color: white; font-weight: bold; }"));
+        orbit_=new QPushButton(QStringLiteral("Orbit"),this);
+        walk_=new QPushButton(QStringLiteral("Walk"),this);
+        orbit_->setGeometry(0,0,66,28);
+        walk_->setGeometry(66,0,66,28);
+        for(auto *button:{orbit_,walk_}) {
+            button->setCheckable(true);
+            button->setAutoExclusive(true);
+            button->setFocusPolicy(Qt::NoFocus);
+            button->setCursor(Qt::PointingHandCursor);
+        }
+        orbit_->setStyleSheet(QStringLiteral("border-top-left-radius:4px; border-bottom-left-radius:4px;"));
+        walk_->setStyleSheet(QStringLiteral("border-top-right-radius:4px; border-bottom-right-radius:4px;"));
+        orbit_->setToolTip(QStringLiteral("Orbit: inspect the model"));
+        walk_->setToolTip(QStringLiteral("Walk: first-person view with WASD"));
+        connect(orbit_,&QPushButton::clicked,this,[this]{selectMode(0);});
+        connect(walk_,&QPushButton::clicked,this,[this]{selectMode(1);});
+        auto *timer=new QTimer(this);
+        connect(timer,&QTimer::timeout,this,[this]{reposition();syncMode();});
+        timer->start(100);
+        syncMode();
+    }
+    ~NavigationModeOverlay() override {
+        if(weak_)obs_weak_source_release(weak_);
+    }
+    void reposition() {
+        if(!preview_||!preview_->isVisible()) {hide();return;}
+        QWidget *dialog=preview_->window();
+        QPoint offset(8,8);
+        // If a narrow preview cannot fit both tools side by side, use
+        // the next row rather than overlaying the light instrument.
+        if(auto *light=dialog->findChild<LightDirectionOverlay *>(
+                QStringLiteral("3dModelLightDirectionOverlay"),Qt::FindDirectChildrenOnly)) {
+            if(light->isVisible() && preview_->width()<width()+light->width()+24)
+                offset.setY(light->height()+12);
+        }
+        if(preview_->width()<width()+16||preview_->height()<offset.y()+height()+8) {
+            hide();return;
+        }
+        const QPoint topLeft=preview_->mapToGlobal(offset);
+        if(pos()!=topLeft)move(topLeft);
+        if(!isVisible()){show();raise();}
+    }
+private:
+    obs_weak_source_t *weak_=nullptr;
+    QPointer<QWidget> preview_;
+    QPushButton *orbit_=nullptr,*walk_=nullptr;
+    int shownMode_=-1;
+
+    void highlightMode(int mode) {
+        (mode==1?walk_:orbit_)->setChecked(true);
+        shownMode_=mode;
+    }
+    // A native dropdown change already refreshes its own controls. External
+    // mode changes (e.g. Recall or Undo) can leave that combo stale, so ask
+    // OBS itself to reload the Properties exactly once on a mismatch.
+    bool nativeModeDiffers(int mode) const {
+        if(!preview_)return false;
+        for(auto *combo:preview_->window()->findChildren<QComboBox *>()) {
+            if(combo->count()==2 &&
+               combo->itemText(0)==QStringLiteral("Orbit (original)") &&
+               combo->itemText(1)==QStringLiteral("Walk (first person)"))
+                return combo->currentIndex()!=mode;
+        }
+        return false;
+    }
+    void syncMode() {
+        if(!preview_||!preview_->isVisible()||!weak_)return;
+        obs_source_t *source=obs_weak_source_get_source(weak_);
+        if(!source){setEnabled(false);return;}
+        if(auto *settings=obs_source_get_settings(source)) {
+            const int mode=obs_data_get_int(settings,"navigation_mode")==1?1:0;
+            obs_data_release(settings);
+            if(mode!=shownMode_) {
+                highlightMode(mode);
+                if(nativeModeDiffers(mode))obs_source_update_properties(source);
+            }
+        }
+        obs_source_release(source);
+    }
+    void selectMode(int mode) {
+        if(!weak_)return;
+        obs_source_t *source=obs_weak_source_get_source(weak_);
+        if(!source){setEnabled(false);return;}
+        if(auto *settings=obs_source_get_settings(source)) {
+            if(obs_data_get_int(settings,"navigation_mode")!=mode) {
+                const std::string name=obs_source_get_name(source);
+                begin_slider_edit(name);
+                // Do not touch the camera poses, FOV, transforms or saved
+                // slots. This is solely a switch of the active projection.
+                obs_data_set_int(settings,"navigation_mode",mode);
+                obs_source_update(source,settings);
+                finish_slider_edit(name);
+                highlightMode(mode);
+                obs_source_update_properties(source);
+            } else highlightMode(mode);
+            obs_data_release(settings);
+        }
+        obs_source_release(source);
+        // OBS reloads the controls; return keyboard focus to the preview
+        // so Walk movement can start immediately after this button click.
+        QTimer::singleShot(0,this,[this]{
+            if(preview_&&preview_->isVisible())preview_->setFocus(Qt::OtherFocusReason);
+        });
+    }
+};
+
 // Handles camera gestures on the actual OBS preview widget. Using an event
 // filter avoids a separate transparent top-level window competing with the
 // native OBSQTDisplay for mouse input.
@@ -992,7 +1113,7 @@ protected:
             auto *mouse = static_cast<QMouseEvent *>(event);
             // The gizmo owns its entire rectangular area, including transparent
             // corners and gaps between rings. Never start a camera drag there.
-            if (isInsideLightGizmo(mouse->globalPosition()))
+            if (isInsideLightGizmo(mouse->globalPosition()) || isInsideNavigationSwitch(mouse->globalPosition()))
                 return true;
             if (mouse->button() != Qt::LeftButton &&
                 mouse->button() != Qt::RightButton &&
@@ -1145,7 +1266,7 @@ protected:
 
         if (event->type() == QEvent::Wheel) {
             auto *wheel = static_cast<QWheelEvent *>(event);
-            if (isInsideLightGizmo(wheel->globalPosition()))
+            if (isInsideLightGizmo(wheel->globalPosition()) || isInsideNavigationSwitch(wheel->globalPosition()))
                 return true;
             const QPointF localPosition = wheel->position();
             if (!getPreviewImageRect().contains(localPosition) ||
@@ -1253,6 +1374,14 @@ private:
         write_walk_settings(settings,pose);
         obs_source_update(source_->source,settings);
         obs_data_release(settings);
+    }
+
+    bool isInsideNavigationSwitch(const QPointF &globalPosition) const {
+        if(!obsQtDisplay_)return false;
+        auto *tool=obsQtDisplay_->window()->findChild<NavigationModeOverlay *>(
+            QStringLiteral("3dModelNavigationModeOverlay"),Qt::FindDirectChildrenOnly);
+        return tool && tool->isVisible() &&
+            QRect(tool->mapToGlobal(QPoint(0,0)),tool->size()).contains(globalPosition.toPoint());
     }
 
     bool isInsideLightGizmo(const QPointF &globalPosition) const
@@ -1493,6 +1622,11 @@ void install_light_direction_overlay(ModelSource *source)
             overlay->move(topRight);
             overlay->show();
             overlay->raise();
+
+            auto *modeSwitch=dialog->findChild<NavigationModeOverlay *>(
+                QStringLiteral("3dModelNavigationModeOverlay"),Qt::FindDirectChildrenOnly);
+            if(!modeSwitch)modeSwitch=new NavigationModeOverlay(source->source,display,dialog);
+            modeSwitch->reposition();
 
             auto *cameraFilter = dialog->findChild<CameraInteractionEventFilter *>(
                 QStringLiteral("3dModelCameraInteractionEventFilter"));
@@ -4480,7 +4614,15 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(walking,"walk_pitch","Walk Pitch (°)",-89.0,89.0,0.1);
     obs_properties_add_float_slider(walking,"walk_fov","Walk FOV (°)",20.0,110.0,0.1);
     auto *walk_props=obs_properties_add_group(camera,"walk_camera_controls","Walk Camera",OBS_GROUP_NORMAL,walking);
-    const bool walking_selected=data&&data->navigation_mode==1;
+    bool walking_selected=data&&data->navigation_mode==1;
+    // The source's requested mode may be newer than its render-thread cache,
+    // particularly when the preview selector requests a Properties reload.
+    if(data&&data->source) {
+        if(auto *settings=obs_source_get_settings(data->source)) {
+            walking_selected=obs_data_get_int(settings,"navigation_mode")==1;
+            obs_data_release(settings);
+        }
+    }
     obs_property_set_visible(orbit_props,!walking_selected);
     obs_property_set_visible(walk_props,walking_selected);
     obs_properties_t *views = obs_properties_create();
