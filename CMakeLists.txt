@@ -78,4 +78,10 @@ if(BUILD_TESTING)
   add_test(NAME walk-camera-test COMMAND walk-camera-test)
   add_executable(walk-input-test tests/walk-input-test.cpp)
   add_test(NAME walk-input-test COMMAND walk-input-test)
+  add_executable(properties-accordion-test tests/properties-accordion-test.cpp)
+  target_link_libraries(properties-accordion-test PRIVATE Qt6::Widgets)
+  add_test(NAME properties-accordion-test COMMAND properties-accordion-test)
+  set_tests_properties(properties-accordion-test PROPERTIES
+    ENVIRONMENT "QT_QPA_PLATFORM=offscreen;QT_PLUGIN_PATH=${OBS_WINDOWS_DEPS_DIR}/plugins"
+    ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:Qt6::Widgets>")
 endif()

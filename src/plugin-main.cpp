@@ -8,6 +8,7 @@
 #include <QWidget>
 #include <QPushButton>
 #include <QComboBox>
+#include <QScrollArea>
 #include <QKeyEvent>
 #include <QSlider>
 #include <QDoubleSpinBox>
@@ -54,6 +55,7 @@
 #include "depth-range.hpp"
 #include "scene-planes.hpp"
 #include "walk-input.hpp"
+#include "properties-accordion.hpp"
 
 namespace {
 void show_message_async(const QString &title, const QString &message, QMessageBox::Icon icon)
@@ -1353,7 +1355,7 @@ private:
             physicalDown(VK_LWIN)||physicalDown(VK_RWIN);
         const bool w=physicalDown('W'),a=physicalDown('A'),s=physicalDown('S'),d=physicalDown('D');
         const auto keys=walk_input::directions(w,a,s,d,modified);
-        const double speed=physicalDown(VK_SHIFT)?3.0:1.0;
+        const double speed=physicalDown(VK_SHIFT)?1.0:0.20;
         const int horizontal=keys.horizontal,forward=keys.forward;
         if(!horizontal&&!forward) {
             // Keep polling throughout the drag, even if all keys are up.
@@ -1561,6 +1563,43 @@ private:
     QPointF last_widget_position_;
 };
 
+// OBS recreates the native property widgets after list changes, mode
+// switches, and Defaults. Follow the actual scroll-area content, not stale
+// children scheduled for deletion. Only decorate new property containers.
+class PropertiesAccordionController final : public QObject {
+public:
+    PropertiesAccordionController(QWidget *dialog,const std::string &name)
+        :QObject(dialog),dialog_(dialog),state_(stateFor(name)) {
+        setObjectName(QStringLiteral("3dModelPropertiesAccordion"));
+        auto *timer=new QTimer(this);
+        connect(timer,&QTimer::timeout,this,[this]{refresh();});
+        timer->start(100);
+        refresh();
+    }
+private:
+    QPointer<QWidget> dialog_;
+    QPointer<QWidget> container_;
+    std::shared_ptr<properties_ui::AccordionState> state_;
+    static std::shared_ptr<properties_ui::AccordionState> stateFor(const std::string &name) {
+        // GUI-thread only, separate from source settings and undo history.
+        static std::unordered_map<std::string,std::shared_ptr<properties_ui::AccordionState>> states;
+        auto &state=states[name];
+        if(!state)state=std::make_shared<properties_ui::AccordionState>();
+        return state;
+    }
+    void refresh() {
+        if(!dialog_||!dialog_->isVisible())return;
+        for(auto *view:dialog_->findChildren<QScrollArea *>()) {
+            if(std::strcmp(view->metaObject()->className(),"OBSPropertiesView")!=0)continue;
+            QWidget *content=view->widget();
+            if(!content||content==container_)return;
+            container_=content;
+            properties_ui::decorate(content,state_);
+            return;
+        }
+    }
+};
+
 class PropertiesVisibilityTracker final : public QObject {
 public:
     explicit PropertiesVisibilityTracker(
@@ -1607,6 +1646,9 @@ void install_light_direction_overlay(ModelSource *source)
             dialog->installEventFilter(visibilityTracker);
         }
         propertiesOpen->store(dialog->isVisible());
+        if(!dialog->findChild<PropertiesAccordionController *>(
+            QStringLiteral("3dModelPropertiesAccordion"),Qt::FindDirectChildrenOnly))
+            new PropertiesAccordionController(dialog,source->source_name);
         const auto children = dialog->findChildren<QWidget *>();
         for (QWidget *display : children) {
             if (std::strcmp(display->metaObject()->className(), "OBSQTDisplay") != 0)
@@ -4548,43 +4590,24 @@ obs_properties_t *source_properties(void *opaque)
     install_light_direction_overlay(data);
     obs_properties_t *props = obs_properties_create();
 
-    // Rendering mode is deliberately the first control: it determines whether
-    // the model remains live in the OBS output or freezes to a cached image.
-    obs_property_t *rendering_mode = obs_properties_add_list(
-        props, "rendering_mode", "Rendering Mode",
-        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
-    obs_property_list_add_int(rendering_mode, "Continuous Rendering (live 3D)", 0);
-    obs_property_list_add_int(rendering_mode, "Static Snapshot (low GPU usage)", 1);
-    obs_properties_add_text(
-        props, "rendering_mode_info",
-        "Continuous Rendering: the 3D model is rendered continuously in OBS. "
-        "Autorotation continues after this window closes.\n\n"
-        "Static Snapshot: the preview updates at approximately 30 FPS while "
-        "this window is open. When it closes, OBS keeps the last image; "
-        "3D rendering and autorotation pause until the window is opened again "
-        "or a setting changes. An active live scene plane keeps rendering live.", OBS_TEXT_INFO);
-    obs_properties_add_float_slider(props, "edge_softening_pixels", "Edge Softening (pixels)", 0.0, 5.0, 0.1);
-    obs_properties_add_text(props, "edge_softening_info",
-        "0 keeps the legacy output exact. Start around 0.7–0.8 pixels for gentle edge softening.", OBS_TEXT_INFO);
-    obs_property_t *save_snapshot_button = obs_properties_add_button2(
-        props, "save_snapshot_png", "Save Snapshot as PNG…",
-        save_snapshot_png_clicked, data);
-    obs_property_set_enabled(save_snapshot_button,
-        data && data->vertex_count > 0 && !data->render_materials.empty());
-
-    // Keep both file selectors together in one section so their labels and
-    // path controls share the same OBS form alignment.
-    obs_properties_t *file_group = obs_properties_create();
-    obs_property_t *obj_path = obs_properties_add_path(
-        file_group, "obj_path", "Model File (OBJ / GLB)", OBS_PATH_FILE,
-        "3D models (*.obj *.glb);;Wavefront OBJ (*.obj);;Binary glTF (*.glb);;All files (*.*)", nullptr);
-    obs_property_set_modified_callback(obj_path, obj_path_modified);
-    // Selecting an unchanged path does not generate an OBS settings update.
-    obs_properties_add_button2(file_group, "reload_obj", "Reload Model",
-                               reload_obj_clicked, data);
-    obs_properties_add_path(file_group, "environment_path", "Environment Map", OBS_PATH_FILE,
-                            "Image files (*.png *.jpg *.jpeg *.bmp);;All files (*.*)", nullptr);
-    obs_properties_add_group(props, "file_section", "File", OBS_GROUP_NORMAL, file_group);
+    obs_properties_t *views = obs_properties_create();
+    const char *view_labels[] = {"View 1", "View 2", "View 3"};
+    for (int i = 0; i < 3; ++i) {
+        if (data) data->view_hotkey_contexts[i] = {data, i};
+        const std::string id = "save_view_" + std::to_string(i + 1);
+        const std::string label = std::string("Store Current as ") + view_labels[i];
+        obs_properties_add_button2(views, id.c_str(), label.c_str(), save_view_clicked,
+                                   data ? &data->view_hotkey_contexts[i] : nullptr);
+        const std::string recall_id = "recall_view_" + std::to_string(i + 1);
+        const std::string recall_label = std::string("Recall View ") + std::to_string(i + 1);
+        obs_properties_add_button2(views, recall_id.c_str(), recall_label.c_str(),
+                                   recall_view_clicked,
+                                   data ? &data->view_hotkey_contexts[i] : nullptr);
+    }
+    auto *travel=obs_properties_add_float_slider(views, "view_transition_seconds", "Travel Time (seconds)", 0.1, 10.0, 0.1);
+    obs_property_set_long_description(travel,
+        "Set three recall hotkeys in OBS Settings > Hotkeys. Each view stores model orientation, position and camera mode/pose. Flights within a mode are smooth; switching projection modes is a cut.");
+    obs_properties_add_group(props, "saved_views", "Saved Views", OBS_GROUP_NORMAL, views);
 
     // Camera section: direct mouse orbit plus a reliable return to the
     // initial view. Orbit pitch/yaw remain available for precise adjustments.
@@ -4593,6 +4616,7 @@ obs_properties_t *source_properties(void *opaque)
     obs_property_list_add_int(nav,"Orbit (original)",0);
     obs_property_list_add_int(nav,"Walk (first person)",1);
     obs_property_set_modified_callback(nav,navigation_mode_changed);
+    obs_property_set_long_description(nav,"Walk: click preview to focus. WASD moves relative to view; Shift restores full walking speed; left drag looks around; right/middle drag moves sideways and up/down; wheel moves forward/back. Orbit uses mouse and sliders.");
     obs_properties_add_button2(camera, "reset_camera_view", "Reset View",
                                reset_camera_view_clicked, data);
     auto *orbit=obs_properties_create();
@@ -4606,7 +4630,6 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(orbit, "camera_pan_y", "Pan Y", -1080.0, 1080.0, 1.0);
     auto *orbit_props=obs_properties_add_group(camera,"orbit_camera_controls","Orbit Camera",OBS_GROUP_NORMAL,orbit);
     auto *walking=obs_properties_create();
-    obs_properties_add_text(walking,"walk_help","Click preview to focus. WASD moves relative to view, Shift accelerates. Left drag looks around; right/middle drags sideways and up/down; wheel moves forward/back. You can combine keys and mouse. Perspective guides remain available in Orbit mode.",OBS_TEXT_INFO);
     obs_properties_add_float_slider(walking,"walk_x","Walk X",-30.0,30.0,0.01);
     obs_properties_add_float_slider(walking,"walk_y","Walk Y (height)",-30.0,30.0,0.01);
     obs_properties_add_float_slider(walking,"walk_z","Walk Z",-30.0,30.0,0.01);
@@ -4625,33 +4648,26 @@ obs_properties_t *source_properties(void *opaque)
     }
     obs_property_set_visible(orbit_props,!walking_selected);
     obs_property_set_visible(walk_props,walking_selected);
-    obs_properties_t *views = obs_properties_create();
-    obs_properties_add_float_slider(views, "view_transition_seconds", "Travel Time (seconds)", 0.1, 10.0, 0.1);
-    const char *view_labels[] = {"View 1", "View 2", "View 3"};
-    for (int i = 0; i < 3; ++i) {
-        if (data) data->view_hotkey_contexts[i] = {data, i};
-        const std::string id = "save_view_" + std::to_string(i + 1);
-        const std::string label = std::string("Store Current as ") + view_labels[i];
-        obs_properties_add_button2(views, id.c_str(), label.c_str(), save_view_clicked,
-                                   data ? &data->view_hotkey_contexts[i] : nullptr);
-        const std::string recall_id = "recall_view_" + std::to_string(i + 1);
-        const std::string recall_label = std::string("Recall View ") + std::to_string(i + 1);
-        obs_properties_add_button2(views, recall_id.c_str(), recall_label.c_str(),
-                                   recall_view_clicked,
-                                   data ? &data->view_hotkey_contexts[i] : nullptr);
-    }
-    obs_properties_add_text(views, "view_hotkey_info",
-        "Set the three recall hotkeys in OBS Settings > Hotkeys. Each view stores the model orientation, position and camera mode/pose. Flights within a mode are smooth; switching projection modes is a cut.", OBS_TEXT_INFO);
-    obs_properties_add_group(camera, "saved_views", "Saved Views", OBS_GROUP_NORMAL, views);
     obs_properties_add_group(props, "camera_section", "Camera", OBS_GROUP_NORMAL, camera);
+
+    // Model file and reload.
+    obs_properties_t *file_group = obs_properties_create();
+    obs_property_t *obj_path = obs_properties_add_path(
+        file_group, "obj_path", "Model File (OBJ / GLB)", OBS_PATH_FILE,
+        "3D models (*.obj *.glb);;Wavefront OBJ (*.obj);;Binary glTF (*.glb);;All files (*.*)", nullptr);
+    obs_property_set_modified_callback(obj_path, obj_path_modified);
+    // Selecting an unchanged path does not generate an OBS settings update.
+    obs_properties_add_button2(file_group, "reload_obj", "Reload Model",
+                               reload_obj_clicked, data);
+    obs_properties_add_group(props, "file_section", "Model & File", OBS_GROUP_NORMAL, file_group);
+
 
     obs_properties_t *scene_plane = obs_properties_create();
     auto *count = obs_properties_add_int(scene_plane, "scene_plane_count", "Number of scene planes",
                                          0, scene_planes::max_count, 1);
     obs_property_set_modified_callback2(count, scene_plane_count_changed, data);
-    obs_properties_add_text(scene_plane, "scene_plane_info",
-        "Set the number of planes, enable each one, and choose its scene. Reducing the count keeps settings for later. "
-        "Scenes containing this source are excluded to prevent recursion.", OBS_TEXT_INFO);
+    obs_property_set_long_description(count,
+        "Set the number of planes, enable each one, and choose its scene. Reducing the count keeps settings for later. Scenes containing this source are excluded to prevent recursion.");
     size_t initial_count = 1;
     if (data) {
         std::lock_guard<std::mutex> lock(data->scene_mutex);
@@ -4664,10 +4680,10 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_bool(guides, "guide_axis_x", "X-axis guides");
     obs_properties_add_bool(guides, "guide_axis_y", "Y-axis guides");
     obs_properties_add_bool(guides, "guide_axis_z", "Z-axis guides");
-    obs_properties_add_group(props, "perspective_guides", "Perspective Guides", OBS_GROUP_NORMAL, guides);
 
 
-    // Transform controls are four peer sections; existing setting keys stay unchanged.
+    // Transform controls share one section; existing setting keys stay unchanged.
+    obs_properties_t *transform=obs_properties_create();
     const char *axes[] = {"X", "Y", "Z"};
     const char *rot[] = {"rotation_x", "rotation_y", "rotation_z"};
     const char *scale[] = {"scale_x", "scale_y", "scale_z"};
@@ -4680,7 +4696,7 @@ obs_properties_t *source_properties(void *opaque)
         const std::string label = std::string("Rotate ") + axes[i] + " (local axis, relative °)";
         obs_properties_add_float_slider(rotation_group, rot[i], label.c_str(), 0.0, 359.0, 1.0);
     }
-    obs_properties_add_group(props, "rotation_group", "Rotation", OBS_GROUP_NORMAL, rotation_group);
+    obs_properties_add_group(transform, "rotation_group", "Rotation", OBS_GROUP_NORMAL, rotation_group);
 
     obs_properties_t *autorotate_group = obs_properties_create();
     for (int i = 0; i < 3; ++i) {
@@ -4688,24 +4704,28 @@ obs_properties_t *source_properties(void *opaque)
         obs_properties_add_bool(autorotate_group, autorotate_enabled[i], label.c_str());
         obs_properties_add_float(autorotate_group, autorotate_speed[i], "RPM", -60.0, 60.0, 0.1);
     }
-    obs_properties_add_group(props, "autorotate_group", "Auto-Rotate", OBS_GROUP_NORMAL, autorotate_group);
+    obs_properties_add_group(transform, "autorotate_group", "Auto-Rotate", OBS_GROUP_NORMAL, autorotate_group);
 
     obs_properties_t *scale_group = obs_properties_create();
     for (int i = 0; i < 3; ++i) {
         const std::string label = std::string("Scale ") + axes[i];
         obs_properties_add_float_slider(scale_group, scale[i], label.c_str(), 0.01, 10.0, 0.01);
     }
-    obs_properties_add_group(props, "scale_group", "Scale", OBS_GROUP_NORMAL, scale_group);
+    obs_properties_add_group(transform, "scale_group", "Scale", OBS_GROUP_NORMAL, scale_group);
 
     obs_properties_t *position_group = obs_properties_create();
     for (int i = 0; i < 3; ++i) {
         const std::string label = std::string("Position ") + axes[i];
         obs_properties_add_float_slider(position_group, pos[i], label.c_str(), -100.0, 100.0, 0.1);
     }
-    obs_properties_add_group(props, "position_group", "Position", OBS_GROUP_NORMAL, position_group);
+    obs_properties_add_group(transform, "position_group", "Position", OBS_GROUP_NORMAL, position_group);
 
-    // Lighting: put the main intensity first, followed by light direction.
+    obs_properties_add_group(props,"transform_section","Model Transform",OBS_GROUP_NORMAL,transform);
+
+    // Lighting and environment belong to the same section.
     obs_properties_t *lighting = obs_properties_create();
+    obs_properties_add_path(lighting, "environment_path", "Environment Map", OBS_PATH_FILE,
+                            "Image files (*.png *.jpg *.jpeg *.bmp);;All files (*.*)", nullptr);
     obs_properties_add_bool(lighting, "force_lighting", "Override MTL Illumination (Force Lighting)");
     obs_properties_add_float_slider(lighting, "light_intensity", "Main Light Intensity", 0.0, 10.0, 0.01);
     obs_properties_add_float_slider(lighting, "light_azimuth", "Azimuth (°)", -180.0, 180.0, 0.1);
@@ -4714,7 +4734,32 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(lighting, "specular_intensity", "Specular Intensity", 0.0, 20.0, 0.01);
     obs_properties_add_float_slider(lighting, "studio_reflection_intensity", "Studio Reflection Intensity", 0.0, 10.0, 0.01);
     obs_properties_add_float_slider(lighting, "environment_intensity", "Environment Map Intensity", 0.0, 10.0, 0.01);
-    obs_properties_add_group(props, "lighting_section", "Main Directional Light", OBS_GROUP_NORMAL, lighting);
+    obs_properties_add_group(props, "lighting_section", "Lighting & Environment", OBS_GROUP_NORMAL, lighting);
+
+    // Rendering and perspective guides go last.
+    obs_properties_t *rendering=obs_properties_create();
+    obs_property_t *rendering_mode = obs_properties_add_list(
+        rendering, "rendering_mode", "Rendering Mode",
+        OBS_COMBO_TYPE_LIST, OBS_COMBO_FORMAT_INT);
+    obs_property_list_add_int(rendering_mode, "Continuous Rendering (live 3D)", 0);
+    obs_property_list_add_int(rendering_mode, "Static Snapshot (low GPU usage)", 1);
+    obs_property_set_long_description(rendering_mode,
+        "Continuous Rendering: the 3D model is rendered continuously in OBS. "
+        "Autorotation continues after this window closes.\n\n"
+        "Static Snapshot: the preview updates at approximately 30 FPS while "
+        "this window is open. When it closes, OBS keeps the last image; "
+        "3D rendering and autorotation pause until the window is opened again "
+        "or a setting changes. An active live scene plane keeps rendering live.");
+    auto *softening=obs_properties_add_float_slider(rendering, "edge_softening_pixels", "Edge Softening (pixels)", 0.0, 5.0, 0.1);
+    obs_property_set_long_description(softening,"0 keeps the legacy output exact. Start around 0.7–0.8 pixels for gentle edge softening.");
+    obs_property_t *save_snapshot_button = obs_properties_add_button2(
+        rendering, "save_snapshot_png", "Save Snapshot as PNG…",
+        save_snapshot_png_clicked, data);
+    obs_property_set_enabled(save_snapshot_button,
+        data && data->vertex_count > 0 && !data->render_materials.empty());
+
+    obs_properties_add_group(rendering, "perspective_guides", "Perspective Guides", OBS_GROUP_NORMAL, guides);
+    obs_properties_add_group(props,"rendering_section","Rendering & Guides",OBS_GROUP_NORMAL,rendering);
 
     return props;
 }

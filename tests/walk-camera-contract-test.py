@@ -30,6 +30,7 @@ assert "walk_input::keepPolling(active_button_!=Qt::NoButton" in plugin
 key_tick=plugin.split("    void moveCameraKeys() {",1)[1].split("    bool isInsideLightGizmo",1)[0]
 assert "source_->navigation_mode!=1" in key_tick
 assert 'obs_data_get_int(settings,"navigation_mode")!=1' in key_tick
+assert "const double speed=physicalDown(VK_SHIFT)?1.0:0.20;" in key_tick
 assert "camera_zoom" not in key_tick and "camera_pan_x" not in key_tick
 assert "movement_keys_" not in plugin
 selector=plugin.split("class NavigationModeOverlay final",1)[1].split("// Handles camera gestures",1)[0]
@@ -45,4 +46,10 @@ assert "nativeModeDiffers(mode)" in selector
 assert "new NavigationModeOverlay(source->source,display,dialog)" in plugin
 assert "isInsideNavigationSwitch(mouse->globalPosition())" in plugin
 assert 'walking_selected=obs_data_get_int(settings,"navigation_mode")==1' in plugin
-print("Walk source contracts passed")
+properties=plugin.split("obs_properties_t *source_properties(void *opaque)",1)[1]
+assert properties.index('"saved_views", "Saved Views"') < properties.index('"camera_section", "Camera"') < properties.index('"file_section", "Model & File"')
+assert properties.index('"lighting_section", "Lighting & Environment"') < properties.index('"rendering_section","Rendering & Guides"')
+assert "obs_property_set_long_description(rendering_mode" in properties
+assert "obs_properties_add_text(\n        props, \"rendering_mode_info\"" not in properties
+assert "properties_ui::decorate(content,state_)" in plugin
+print("Walk and properties source contracts passed")
