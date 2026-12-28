@@ -969,37 +969,19 @@ protected:
                 return true;
             }
         }
-        if (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease) {
+        // WASD belongs solely to Walk mode. Let Orbit and the rest of OBS
+        // receive ordinary keyboard events without intercepting them.
+        if (walkMode && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)) {
             auto *key=static_cast<QKeyEvent*>(event);
-            const int k=key->key();
-            if(isMovementKey(k)) {
-                if(walkMode) {
-                    if(!walkInputEligible() ||
-                       (key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier)))
-                        return QObject::eventFilter(watched,event);
-                    // While captured, Qt can omit both press and release
-                    // events. The timer samples physical WASD independently.
-                    if(event->type()==QEvent::KeyPress && !movement_timer_->isActive()) {
-                        if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
-                        startMovementTimer();
-                        moveCameraKeys();
-                    }
-                    return true;
-                }
-                if(event->type()==QEvent::KeyRelease) {
-                    if(!key->isAutoRepeat()) { movement_keys_.erase(k); if(movement_keys_.empty()) finishKeys(); }
-                    return true;
-                }
-                if(!obsQtDisplay_->hasFocus() || (!walkMode && active_button_!=Qt::NoButton) ||
+            if(isMovementKey(key->key())) {
+                if(!walkInputEligible() ||
                    (key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier)))
                     return QObject::eventFilter(watched,event);
-                if(!key->isAutoRepeat()) {
-                    if(movement_keys_.empty()) {
-                        if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
-                        last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(33);
-                        movement_timer_->start();
-                    }
-                    movement_keys_.insert(k);
+                // While captured, Qt can omit both press and release
+                // events. The timer samples physical WASD independently.
+                if(event->type()==QEvent::KeyPress && !movement_timer_->isActive()) {
+                    if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
+                    startMovementTimer();
                     moveCameraKeys();
                 }
                 return true;
@@ -1198,7 +1180,6 @@ protected:
 
 private:
     QTimer *movement_timer_=nullptr;
-    std::unordered_set<int> movement_keys_;
     std::chrono::steady_clock::time_point last_move_{};
 
     static bool isMovementKey(int key) {
@@ -1222,67 +1203,54 @@ private:
     }
     void finishKeys() {
         if(!movement_timer_||!movement_timer_->isActive())return;
-        movement_timer_->stop();movement_keys_.clear();
+        movement_timer_->stop();
         if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton)finish_slider_edit(source_->source_name); }
     }
     void moveCameraKeys() {
-        if(!source_||!source_->source||!obsQtDisplay_) { finishKeys();return; }
-        const bool walkMode=source_->navigation_mode==1;
-        if(walkMode) {
-            if(!walkInputEligible()) {
-                finishKeys();
-                if(active_button_!=Qt::NoButton)finishInteraction();
-                return;
-            }
-            // Recover from a lost mouse-up (e.g. native capture cancellation).
-            if(active_button_!=Qt::NoButton) {
-                const int vk=active_button_==Qt::LeftButton?VK_LBUTTON:
-                    active_button_==Qt::RightButton?VK_RBUTTON:VK_MBUTTON;
-                if(!physicalDown(vk))finishInteraction();
-            }
-            if(!walkInputEligible()) {finishKeys();return;}
-        } else if(!obsQtDisplay_->hasFocus()||!obsQtDisplay_->isVisible()) {
+        // Recheck the mode even if it changes while the timer is running.
+        if(!source_||!source_->source||!obsQtDisplay_||source_->navigation_mode!=1) {
             finishKeys();return;
         }
+        if(!walkInputEligible()) {
+            finishKeys();
+            if(active_button_!=Qt::NoButton)finishInteraction();
+            return;
+        }
+        // Recover from a lost mouse-up (e.g. native capture cancellation).
+        if(active_button_!=Qt::NoButton) {
+            const int vk=active_button_==Qt::LeftButton?VK_LBUTTON:
+                active_button_==Qt::RightButton?VK_RBUTTON:VK_MBUTTON;
+            if(!physicalDown(vk))finishInteraction();
+        }
+        if(!walkInputEligible()) {finishKeys();return;}
         const auto now=std::chrono::steady_clock::now();
         const double seconds=std::clamp(std::chrono::duration<double>(now-last_move_).count(),0.0,0.10);
         last_move_=now;
         // Poll only the controls of this focused/dragging foreground preview,
         // never other applications, and never store or log key samples.
-        const bool modified=walkMode && (physicalDown(VK_CONTROL)||physicalDown(VK_MENU)||
-            physicalDown(VK_LWIN)||physicalDown(VK_RWIN));
-        const auto keys=walkMode?walk_input::directions(
-            physicalDown('W'),physicalDown('A'),physicalDown('S'),physicalDown('D'),modified):
-            walk_input::Directions{
-                static_cast<int>(movement_keys_.count(Qt::Key_A))-static_cast<int>(movement_keys_.count(Qt::Key_D)),
-                static_cast<int>(movement_keys_.count(Qt::Key_W))-static_cast<int>(movement_keys_.count(Qt::Key_S))};
-        const double speed=(walkMode?physicalDown(VK_SHIFT):
-            bool(QApplication::keyboardModifiers() & Qt::ShiftModifier))?3.0:1.0;
+        const bool modified=physicalDown(VK_CONTROL)||physicalDown(VK_MENU)||
+            physicalDown(VK_LWIN)||physicalDown(VK_RWIN);
+        const bool w=physicalDown('W'),a=physicalDown('A'),s=physicalDown('S'),d=physicalDown('D');
+        const auto keys=walk_input::directions(w,a,s,d,modified);
+        const double speed=physicalDown(VK_SHIFT)?3.0:1.0;
         const int horizontal=keys.horizontal,forward=keys.forward;
         if(!horizontal&&!forward) {
             // Keep polling throughout the drag, even if all keys are up.
             // Opposing keys cancel motion without ending a held-key gesture.
-            if(walkMode && !walk_input::keepPolling(active_button_!=Qt::NoButton,
-                physicalDown('W')||physicalDown('A')||physicalDown('S')||physicalDown('D')))
+            if(!walk_input::keepPolling(active_button_!=Qt::NoButton,w||a||s||d))
                 finishKeys();
             return;
         }
         obs_data_t *settings=obs_source_get_settings(source_->source);
         if(!settings)return;
-        if(obs_data_get_int(settings,"navigation_mode")==1) {
-            const double norm=std::max(1.0,std::hypot(static_cast<double>(horizontal),static_cast<double>(forward)));
-            // Existing Orbit pan's sign is A positive. Walking A is local left.
-            const auto pose=walk_camera::move(read_walk_settings(settings),-horizontal*seconds*speed/norm,forward*seconds*speed/norm,0.0);
-            write_walk_settings(settings,pose);
-            obs_source_update(source_->source,settings);
+        // The requested settings can be newer than the renderer's mode.
+        if(obs_data_get_int(settings,"navigation_mode")!=1) {
             obs_data_release(settings);
-            return;
+            finishKeys();return;
         }
-        const double width=static_cast<double>(std::max<uint32_t>(1u,source_->width));
-        const double pan=std::clamp(obs_data_get_double(settings,"camera_pan_x")+horizontal*width*0.25*seconds*speed,-width,width);
-        const double zoom=std::clamp(obs_data_get_double(settings,"camera_zoom")*std::exp(forward*seconds*speed*0.9),0.10,5.0);
-        obs_data_set_double(settings,"camera_pan_x",pan);
-        obs_data_set_double(settings,"camera_zoom",zoom);
+        const double norm=std::max(1.0,std::hypot(static_cast<double>(horizontal),static_cast<double>(forward)));
+        const auto pose=walk_camera::move(read_walk_settings(settings),-horizontal*seconds*speed/norm,forward*seconds*speed/norm,0.0);
+        write_walk_settings(settings,pose);
         obs_source_update(source_->source,settings);
         obs_data_release(settings);
     }

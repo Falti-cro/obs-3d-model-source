@@ -11,7 +11,7 @@ assert shader.count("o.uv_projective=float3(v.uv.x,1.0-v.uv.y,1.0)")==2
 assert shader.count("o.pos = mul(float4(p, 1.0), ViewProj);")==2
 assert "obs_data_set_default_int(settings,\"navigation_mode\",0)" in plugin
 assert "if(!walkMode)finishKeys()" in plugin
-assert "(!walkMode && active_button_!=Qt::NoButton)" in plugin
+assert "if (walkMode && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease))" in plugin
 assert "walk_camera::move(read_walk_settings(settings),-horizontal" in plugin
 assert "if(walkMode)" in plugin
 assert "if(!movement_timer_->isActive())finish_slider_edit(sourceName)" in plugin
@@ -25,6 +25,11 @@ assert "GetForegroundWindow()==reinterpret_cast<HWND>(dialog->winId())" in plugi
 assert "walk_input::eligible(foregroundProperties()" in plugin
 assert "if(!walkInputEligible())" in plugin
 assert "(!walkMode || active_button_==Qt::NoButton)" in plugin
-assert "physicalDown('W'),physicalDown('A'),physicalDown('S'),physicalDown('D')" in plugin
+assert "const bool w=physicalDown('W'),a=physicalDown('A'),s=physicalDown('S'),d=physicalDown('D')" in plugin
 assert "walk_input::keepPolling(active_button_!=Qt::NoButton" in plugin
+key_tick=plugin.split("    void moveCameraKeys() {",1)[1].split("    bool isInsideLightGizmo",1)[0]
+assert "source_->navigation_mode!=1" in key_tick
+assert 'obs_data_get_int(settings,"navigation_mode")!=1' in key_tick
+assert "camera_zoom" not in key_tick and "camera_pan_x" not in key_tick
+assert "movement_keys_" not in plugin
 print("Walk source contracts passed")
