@@ -24,6 +24,10 @@ for key in ("W","A","S","D"):
 assert "obsQtDisplay_->hasFocus()" in keys
 assert "Qt::ShiftModifier" in keys
 assert "QEvent::FocusOut" in keys and "finishKeys()" in keys
-assert "obs_data_set_double(settings,\"camera_pan_x\",pan)" in keys
-assert "obs_data_set_double(settings,\"camera_zoom\",zoom)" in keys
+# Since v0.4.3 keyboard input belongs solely to Walk: actual camera
+# translation, never the legacy Orbit pan/zoom settings.
+tick=keys.split("void moveCameraKeys() {",1)[1].split("bool isInsideLightGizmo",1)[0]
+assert 'walk_camera::move(read_walk_settings(settings),-horizontal' in tick
+assert 'write_walk_settings(settings,pose)' in tick
+assert 'camera_pan_x' not in tick and 'camera_zoom' not in tick
 print("GLB and local keyboard controls source contracts passed")

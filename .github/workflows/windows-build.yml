@@ -106,11 +106,17 @@ jobs:
       - name: Check renderer source contracts
         run: |
           python tests/scene-plane-contract-test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/force-lighting-contract-test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/edge-softening-reference.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/perspective-uv-reference.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/glb-contract-test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python tests/walk-camera-contract-test.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Stage complete OBS plugin package
         shell: pwsh

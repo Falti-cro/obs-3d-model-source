@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 from pathlib import Path
 root=Path(__file__).resolve().parents[1]
-shader=(root/"data/effects/model.effect").read_text()
-plugin=(root/"src/plugin-main.cpp").read_text()
+shader=(root/"data/effects/model.effect").read_text(encoding="utf-8")
+plugin=(root/"src/plugin-main.cpp").read_text(encoding="utf-8")
 assert "float4 WalkClip(float3 p)" in shader
 assert "nearPlane*(farPlane-p.z)/(farPlane-nearPlane),p.z" in shader
 assert "float nearPlane=2.0;" in shader and "float farPlane=50000.0;" in shader
