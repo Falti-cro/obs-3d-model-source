@@ -52,4 +52,15 @@ assert properties.index('"lighting_section", "Lighting & Environment"') < proper
 assert "obs_property_set_long_description(rendering_mode" in properties
 assert "obs_properties_add_text(\n        props, \"rendering_mode_info\"" not in properties
 assert "properties_ui::decorate(content,state_)" in plugin
+assert "walk_camera::pan_drag(p,widgetDelta.x(),widgetDelta.y()," in plugin
+assert 'obs_properties_add_float_slider(camera,"walk_fov","Field of View (Walk, °)",20.0,110.0,0.1)' in properties
+assert 'obs_properties_add_float_slider(camera,"camera_fov","Field of View (Orbit, °)",20.0,100.0,0.1)' in properties
+assert properties.index('auto *walk_fov=') < properties.index('"reset_camera_view"') < properties.index('auto *walking=')
+assert properties.count('obs_properties_add_float_slider(camera,"walk_fov"')==1
+assert 'obs_property_set_visible(walk_fov,walking_selected)' in properties
+assert 'obs_property_set_visible(orbit_fov,!walking_selected)' in properties
+assert 'obs_properties_get(props,"walk_fov"))obs_property_set_visible(fov,walk)' in plugin
+assert 'obs_properties_get(props,"camera_fov"))obs_property_set_visible(fov,!walk)' in plugin
+assert 'gs_effect_set_float(data->param_walk_fov,static_cast<float>(data->walk.fov))' in plugin
+assert 'tan(walk_fov*' in shader
 print("Walk and properties source contracts passed")

@@ -1201,8 +1201,9 @@ protected:
                     p=walk_camera::sanitized(p);
                 } else {
                     // Real camera-local strafe and vertical translation, no image pan.
-                    p=walk_camera::move(p,-widgetDelta.x()*3.0/std::max(1,obsQtDisplay_->width()),0.0,
-                        widgetDelta.y()*3.0/std::max(1,obsQtDisplay_->height()));
+                    p=walk_camera::pan_drag(p,widgetDelta.x(),widgetDelta.y(),
+                        obsQtDisplay_->width(),obsQtDisplay_->height(),
+                        mouse->modifiers().testFlag(Qt::ShiftModifier));
                 }
                 write_walk_settings(settings,p);
                 obs_source_update(source_->source,settings);
@@ -1458,7 +1459,8 @@ private:
                     else if (label->text() == QStringLiteral("Walk Z"))setting="walk_z";
                     else if (label->text() == QStringLiteral("Walk Yaw (°)"))setting="walk_yaw";
                     else if (label->text() == QStringLiteral("Walk Pitch (°)"))setting="walk_pitch";
-                    else if (label->text() == QStringLiteral("Walk FOV (°)"))setting="walk_fov";
+                    else if (label->text() == QStringLiteral("Field of View (Walk, °)"))setting="walk_fov";
+                    else if (label->text() == QStringLiteral("Field of View (Orbit, °)"))setting="camera_fov";
                     if (!setting)
                         continue;
 
@@ -4581,6 +4583,8 @@ bool navigation_mode_changed(obs_properties_t *props,obs_property_t *,obs_data_t
     auto *walking=obs_properties_get(props,"walk_camera_controls");
     if(orbit)obs_property_set_visible(orbit,!walk);
     if(walking)obs_property_set_visible(walking,walk);
+    if(auto *fov=obs_properties_get(props,"camera_fov"))obs_property_set_visible(fov,!walk);
+    if(auto *fov=obs_properties_get(props,"walk_fov"))obs_property_set_visible(fov,walk);
     return true;
 }
 
@@ -4616,7 +4620,12 @@ obs_properties_t *source_properties(void *opaque)
     obs_property_list_add_int(nav,"Orbit (original)",0);
     obs_property_list_add_int(nav,"Walk (first person)",1);
     obs_property_set_modified_callback(nav,navigation_mode_changed);
-    obs_property_set_long_description(nav,"Walk: click preview to focus. WASD moves relative to view; Shift restores full walking speed; left drag looks around; right/middle drag moves sideways and up/down; wheel moves forward/back. Orbit uses mouse and sliders.");
+    obs_property_set_long_description(nav,"Walk: click preview to focus. WASD moves relative to view; Shift restores full walking speed; left drag looks around; right/middle drag moves sideways and up/down at fine speed (hold Shift for fast movement); wheel moves forward/back. Orbit uses mouse and sliders.");
+    // Keep the active lens control immediately below the mode selector.
+    // These are independent persisted settings, not a shared lens value.
+    auto *orbit_fov=obs_properties_add_float_slider(camera,"camera_fov","Field of View (Orbit, °)",20.0,100.0,0.1);
+    auto *walk_fov=obs_properties_add_float_slider(camera,"walk_fov","Field of View (Walk, °)",20.0,110.0,0.1);
+    obs_property_set_long_description(walk_fov,"Vertical field of view of the Walk camera. This changes the lens angle, not its position. Default: 60 degrees.");
     obs_properties_add_button2(camera, "reset_camera_view", "Reset View",
                                reset_camera_view_clicked, data);
     auto *orbit=obs_properties_create();
@@ -4625,7 +4634,6 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(orbit, "camera_zoom", "Zoom", 0.10, 5.0, 0.01);
     obs_properties_add_float_slider(orbit, "camera_height", "Camera Height", -500.0, 500.0, 1.0);
     obs_properties_add_float_slider(orbit, "camera_tilt", "Camera Tilt (degrees)", -90.0, 90.0, 0.5);
-    obs_properties_add_float_slider(orbit, "camera_fov", "Field of View (°)", 20.0, 100.0, 0.1);
     obs_properties_add_float_slider(orbit, "camera_pan_x", "Pan X", -1920.0, 1920.0, 1.0);
     obs_properties_add_float_slider(orbit, "camera_pan_y", "Pan Y", -1080.0, 1080.0, 1.0);
     auto *orbit_props=obs_properties_add_group(camera,"orbit_camera_controls","Orbit Camera",OBS_GROUP_NORMAL,orbit);
@@ -4635,7 +4643,6 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(walking,"walk_z","Walk Z",-30.0,30.0,0.01);
     obs_properties_add_float_slider(walking,"walk_yaw","Walk Yaw (°)",-180.0,180.0,0.1);
     obs_properties_add_float_slider(walking,"walk_pitch","Walk Pitch (°)",-89.0,89.0,0.1);
-    obs_properties_add_float_slider(walking,"walk_fov","Walk FOV (°)",20.0,110.0,0.1);
     auto *walk_props=obs_properties_add_group(camera,"walk_camera_controls","Walk Camera",OBS_GROUP_NORMAL,walking);
     bool walking_selected=data&&data->navigation_mode==1;
     // The source's requested mode may be newer than its render-thread cache,
@@ -4648,6 +4655,8 @@ obs_properties_t *source_properties(void *opaque)
     }
     obs_property_set_visible(orbit_props,!walking_selected);
     obs_property_set_visible(walk_props,walking_selected);
+    obs_property_set_visible(orbit_fov,!walking_selected);
+    obs_property_set_visible(walk_fov,walking_selected);
     obs_properties_add_group(props, "camera_section", "Camera", OBS_GROUP_NORMAL, camera);
 
     // Model file and reload.

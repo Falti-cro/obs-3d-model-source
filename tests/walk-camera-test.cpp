@@ -23,6 +23,16 @@ int main() {
  // Moving forward changes camera-space depth, not model scale.
  const auto base=view(p,180,0,360), forward=view(move(p,0,1,0),180,0,360);
  check(near(base[0],forward[0])&&near(base[2]-forward[2],180),"True camera translation");
+ auto fine=pan_drag(p,100,50,1000,500,false),fast=pan_drag(p,100,50,1000,500,true);
+ check(near(fine.position[0],-.06)&&near(fine.position[1],.06),"Fine Walk pan");
+ check(near(fast.position[0],5*fine.position[0])&&near(fast.position[1],5*fine.position[1]),"Shift restores original pan");
+ auto resized=pan_drag(p,200,100,2000,1000,false);
+ check(near(fine.position[0],resized.position[0])&&near(fine.position[1],resized.position[1]),"Pan is proportional to preview size");
+ p.yaw=90; auto turned=pan_drag(p,100,50,1000,500,false);
+ check(near(turned.position[0],0)&&near(turned.position[2],.06)&&near(turned.position[1],.06),"Fine pan remains camera-relative");
+ p.yaw=0;p.fov=30;auto narrow=clip(p,{{1,0,100}},1);
+ p.fov=90;auto wide=clip(p,{{1,0,100}},1);
+ check(narrow[0]/narrow[3]>wide[0]/wide[3]&&near(narrow[2],wide[2])&&near(narrow[3],wide[3]),"Walk FOV changes lens, not viewpoint depth");
  view_pose::Pose x,y;x.navigation_mode=y.navigation_mode=1;
  x.walk.yaw=170;y.walk.yaw=-170;x.walk.position={{0,0,-3}};y.walk.position={{1,2,3}};
  auto mid=view_pose::interpolate(x,y,0.5);

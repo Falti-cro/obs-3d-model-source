@@ -34,6 +34,12 @@ inline Pose move(Pose p,double right,double forward,double up) {
     p.position[2]+=-right*sy+forward*cy*ct;
     return sanitized(p);
 }
+// The original Walk drag traversed three model units across the preview.
+// Fine positioning uses one fifth of that; Shift restores the old speed.
+inline Pose pan_drag(Pose p,double dx,double dy,double width,double height,bool fast) {
+    const double units=fast?3.0:0.6;
+    return move(p,-dx*units/std::max(1.0,width),0.0,dy*units/std::max(1.0,height));
+}
 inline std::array<double,3> view(const Pose &p,double x,double y,double z) {
     x-=p.position[0]*world_scale; y+=p.position[1]*world_scale; z-=p.position[2]*world_scale;
     const double sy=std::sin(p.yaw*pi/180.0),cy=std::cos(p.yaw*pi/180.0);
