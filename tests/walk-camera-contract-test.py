@@ -63,4 +63,12 @@ assert 'obs_properties_get(props,"walk_fov"))obs_property_set_visible(fov,walk)'
 assert 'obs_properties_get(props,"camera_fov"))obs_property_set_visible(fov,!walk)' in plugin
 assert 'gs_effect_set_float(data->param_walk_fov,static_cast<float>(data->walk.fov))' in plugin
 assert 'tan(walk_fov*' in shader
+assert 'obs_properties_add_bool(camera,"walk_dolly_zoom","Dolly Zoom (keep framing)")' in properties
+assert 'obs_property_set_visible(focus,walking_selected&&dolly_selected)' in properties
+assert 'obs_data_set_default_bool(settings,"walk_dolly_zoom",false)' in plugin
+assert 'walk_camera::same_viewpoint(data->walk,requested_walk)' in plugin
+assert '!path_changed&&!restoring_snapshot&&!was_transitioning' in plugin
+assert 'write_walk_settings(settings,result.pose)' in plugin
+assert 'obs_data_set_double(settings,"walk_dolly_focus",result.focus)' in plugin
+assert plugin.index("const auto result=walk_camera::dolly_zoom") < plugin.index("obs_data_t *new_snapshot = create_settings_snapshot(settings)",plugin.index("const auto result=walk_camera::dolly_zoom"))
 print("Walk and properties source contracts passed")

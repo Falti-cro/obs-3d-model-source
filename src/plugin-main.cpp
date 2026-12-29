@@ -3169,11 +3169,13 @@ bool reset_camera_view_clicked(obs_properties_t *, obs_property_t *, void *priv)
 
     // Walk has its own reset; it must not change the orbit/model pose.
     if(obs_data_get_int(settings,"navigation_mode")==1) {
+        obs_data_set_bool(settings,"walk_dolly_zoom",false);
+        obs_data_set_double(settings,"walk_dolly_focus",walk_camera::default_focus);
         write_walk_settings(settings,walk_camera::Pose{});
         obs_source_update(data->source,settings);
         obs_data_release(settings);
         finish_slider_edit(data->source_name);
-        return false;
+        return true;
     }
     // Restore the source's initial model orientation and camera framing.
     obs_data_set_double(settings, "orientation_w", 0.0);
@@ -3587,8 +3589,9 @@ void source_destroy(void *opaque)
 void source_update(void *opaque, obs_data_t *settings)
 {
     auto *data = static_cast<ModelSource *>(opaque);
-    // Applying a fresh settings state interrupts an in-flight recall. The
-    // three hotkey handler arms its newly captured transition after this call.
+    // Applying a fresh settings state interrupts an in-flight recall.
+    // Never reinterpret a recall/undo or simultaneous pose edit as a lens gesture.
+    const bool was_transitioning=data->view_transition_active;
     data->view_transition_active = false;
     data->view_transition_seconds = std::clamp(
         obs_data_get_double(settings, "view_transition_seconds"), 0.1, 10.0);
@@ -3646,6 +3649,8 @@ void source_update(void *opaque, obs_data_t *settings)
         obs_data_set_double(settings, "camera_pan_x", 0.0);
         obs_data_set_double(settings, "camera_pan_y", 0.0);
         write_walk_settings(settings,walk_camera::Pose{});
+        obs_data_set_bool(settings,"walk_dolly_zoom",false);
+        obs_data_set_double(settings,"walk_dolly_focus",walk_camera::default_focus);
         // Ray-travel direction calibrated from the tested light-gizmo
         // orientation so the default main light points toward the model.
         obs_data_set_double(settings, "light_x", -0.63);
@@ -3688,8 +3693,24 @@ void source_update(void *opaque, obs_data_t *settings)
     // Settings changes require one fresh frame even when the editor is closed.
     data->snapshot_valid.store(false);
 
-    // Snapshot after new-file defaults have been applied. This keeps Undo/Redo
-    // consistent: undo restores the previous model and its exact parameters.
+    // A user lens-only edit with Dolly Zoom enabled moves the actual Walk
+    // camera and persists the resulting pose before the undo snapshot.
+    // A saved pose, Reset, model load, mode switch and Undo retain exact values.
+    bool dolly_changed=false;
+    const auto requested_walk=read_walk_settings(settings);
+    if(!path_changed&&!restoring_snapshot&&!was_transitioning&&
+       data->navigation_mode==1&&obs_data_get_int(settings,"navigation_mode")==1&&
+       obs_data_get_bool(settings,"walk_dolly_zoom")&&
+       walk_camera::same_viewpoint(data->walk,requested_walk)&&
+       std::abs(requested_walk.fov-data->walk.fov)>1e-8) {
+        const auto result=walk_camera::dolly_zoom(data->walk,requested_walk.fov,
+            obs_data_get_double(settings,"walk_dolly_focus"));
+        write_walk_settings(settings,result.pose);
+        obs_data_set_double(settings,"walk_dolly_focus",result.focus);
+        dolly_changed=true;
+    }
+    // Snapshot after new-file defaults and any dolly compensation were applied.
+    // Undo restores the previous model and its exact parameters.
     obs_data_t *new_snapshot = create_settings_snapshot(settings);
     if (data->undo_snapshot && !restoring_snapshot &&
         !slider_edit_active(data->source_name))
@@ -3858,6 +3879,10 @@ void source_update(void *opaque, obs_data_t *settings)
     if (data->undo_snapshot)
         obs_data_release(data->undo_snapshot);
     data->undo_snapshot = new_snapshot;
+    // The FOV gesture also changed XYZ and focus. Rebuild only after OBS has
+    // committed the settings so native controls show the actual new values.
+    if(dolly_changed && data->source && data->properties_open && data->properties_open->load())
+        obs_source_update_properties(data->source);
 }
 
 uint32_t source_width(void *opaque) { return static_cast<ModelSource *>(opaque)->width; }
@@ -4585,6 +4610,9 @@ bool navigation_mode_changed(obs_properties_t *props,obs_property_t *,obs_data_t
     if(walking)obs_property_set_visible(walking,walk);
     if(auto *fov=obs_properties_get(props,"camera_fov"))obs_property_set_visible(fov,!walk);
     if(auto *fov=obs_properties_get(props,"walk_fov"))obs_property_set_visible(fov,walk);
+    if(auto *dolly=obs_properties_get(props,"walk_dolly_zoom"))obs_property_set_visible(dolly,walk);
+    if(auto *focus=obs_properties_get(props,"walk_dolly_focus"))
+        obs_property_set_visible(focus,walk&&obs_data_get_bool(settings,"walk_dolly_zoom"));
     return true;
 }
 
@@ -4625,7 +4653,11 @@ obs_properties_t *source_properties(void *opaque)
     // These are independent persisted settings, not a shared lens value.
     auto *orbit_fov=obs_properties_add_float_slider(camera,"camera_fov","Field of View (Orbit, °)",20.0,100.0,0.1);
     auto *walk_fov=obs_properties_add_float_slider(camera,"walk_fov","Field of View (Walk, °)",20.0,110.0,0.1);
-    obs_property_set_long_description(walk_fov,"Vertical field of view of the Walk camera. This changes the lens angle, not its position. Default: 60 degrees.");
+    obs_property_set_long_description(walk_fov,"Vertical field of view of the Walk camera. Normally this changes only its lens angle. With Dolly Zoom enabled it also moves the camera to preserve subject framing. Default: 60 degrees.");
+    auto *dolly=obs_properties_add_bool(camera,"walk_dolly_zoom","Dolly Zoom (keep framing)");
+    obs_property_set_modified_callback(dolly,navigation_mode_changed);
+    auto *focus=obs_properties_add_float_slider(camera,"walk_dolly_focus","Dolly Focus Distance",walk_camera::min_focus,walk_camera::max_focus,0.01);
+    obs_property_set_long_description(focus,"Distance along the viewing direction to the subject to keep the same size, in normalized model units. Adjust this to choose a nearer or farther reference plane; it tracks the new distance during a dolly zoom.");
     obs_properties_add_button2(camera, "reset_camera_view", "Reset View",
                                reset_camera_view_clicked, data);
     auto *orbit=obs_properties_create();
@@ -4645,11 +4677,13 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(walking,"walk_pitch","Walk Pitch (°)",-89.0,89.0,0.1);
     auto *walk_props=obs_properties_add_group(camera,"walk_camera_controls","Walk Camera",OBS_GROUP_NORMAL,walking);
     bool walking_selected=data&&data->navigation_mode==1;
+    bool dolly_selected=false;
     // The source's requested mode may be newer than its render-thread cache,
     // particularly when the preview selector requests a Properties reload.
     if(data&&data->source) {
         if(auto *settings=obs_source_get_settings(data->source)) {
             walking_selected=obs_data_get_int(settings,"navigation_mode")==1;
+            dolly_selected=obs_data_get_bool(settings,"walk_dolly_zoom");
             obs_data_release(settings);
         }
     }
@@ -4657,6 +4691,8 @@ obs_properties_t *source_properties(void *opaque)
     obs_property_set_visible(walk_props,walking_selected);
     obs_property_set_visible(orbit_fov,!walking_selected);
     obs_property_set_visible(walk_fov,walking_selected);
+    obs_property_set_visible(dolly,walking_selected);
+    obs_property_set_visible(focus,walking_selected&&dolly_selected);
     obs_properties_add_group(props, "camera_section", "Camera", OBS_GROUP_NORMAL, camera);
 
     // Model file and reload.
@@ -4817,6 +4853,8 @@ void source_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings,"walk_yaw",0.0);
     obs_data_set_default_double(settings,"walk_pitch",0.0);
     obs_data_set_default_double(settings,"walk_fov",60.0);
+    obs_data_set_default_bool(settings,"walk_dolly_zoom",false);
+    obs_data_set_default_double(settings,"walk_dolly_focus",walk_camera::default_focus);
     obs_data_set_default_double(settings, "view_transition_seconds", 1.0);
     obs_data_set_default_int(settings, "scene_plane_count", 1);
     for (size_t i = 0; i < scene_planes::max_count; ++i) {

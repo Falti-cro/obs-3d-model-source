@@ -40,6 +40,42 @@ inline Pose pan_drag(Pose p,double dx,double dy,double width,double height,bool 
     const double units=fast?3.0:0.6;
     return move(p,-dx*units/std::max(1.0,width),0.0,dy*units/std::max(1.0,height));
 }
+// Dolly zoom maintains the projected scale at a reference depth, moving the
+// camera along its sightline as the physical lens angle changes.
+inline constexpr double min_focus=0.02, max_focus=60.0, default_focus=0.5;
+inline double focus_distance(double d) {return bounded(d,default_focus,min_focus,max_focus);}
+inline bool same_viewpoint(const Pose &a,const Pose &b) {
+    for(int i=0;i<3;++i)if(std::abs(a.position[i]-b.position[i])>1e-8)return false;
+    return std::abs(std::remainder(a.yaw-b.yaw,360.0))<=1e-8 &&
+           std::abs(a.pitch-b.pitch)<=1e-8;
+}
+struct DollyResult { Pose pose; double focus; };
+inline DollyResult dolly_zoom(Pose p,double target_fov,double focus) {
+    p=sanitized(p);
+    focus=focus_distance(focus);
+    target_fov=bounded(target_fov,p.fov,20.0,110.0);
+    const double old_tan=std::tan(p.fov*pi/360.0);
+    const double target_tan=std::tan(target_fov*pi/360.0);
+    const double desired=focus-focus*old_tan/target_tan;
+    // Do not clamp XYZ independently: preserve the sightline and stop
+    // both dolly and lens at the first travel/depth limit.
+    const double yaw=p.yaw*pi/180.0,pitch=p.pitch*pi/180.0;
+    const std::array<double,3> forward{{std::sin(yaw)*std::cos(pitch),
+        std::sin(pitch),std::cos(yaw)*std::cos(pitch)}};
+    double lo=focus-max_focus,hi=focus-min_focus;
+    for(int i=0;i<3;++i) {
+        if(std::abs(forward[i])<1e-12)continue;
+        const double a=(-30.0-p.position[i])/forward[i];
+        const double b=(30.0-p.position[i])/forward[i];
+        lo=std::max(lo,std::min(a,b));hi=std::min(hi,std::max(a,b));
+    }
+    const double travel=std::clamp(desired,lo,hi);
+    const double new_focus=focus-travel;
+    auto moved=move(p,0.0,travel,0.0);
+    moved.fov=std::abs(travel-desired)<1e-9?target_fov:
+        bounded(360.0/pi*std::atan(focus*old_tan/new_focus),p.fov,20.0,110.0);
+    return {moved,new_focus};
+}
 inline std::array<double,3> view(const Pose &p,double x,double y,double z) {
     x-=p.position[0]*world_scale; y+=p.position[1]*world_scale; z-=p.position[2]*world_scale;
     const double sy=std::sin(p.yaw*pi/180.0),cy=std::cos(p.yaw*pi/180.0);

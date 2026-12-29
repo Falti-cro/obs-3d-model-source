@@ -33,6 +33,22 @@ int main() {
  p.yaw=0;p.fov=30;auto narrow=clip(p,{{1,0,100}},1);
  p.fov=90;auto wide=clip(p,{{1,0,100}},1);
  check(narrow[0]/narrow[3]>wide[0]/wide[3]&&near(narrow[2],wide[2])&&near(narrow[3],wide[3]),"Walk FOV changes lens, not viewpoint depth");
+
+ // The real reference plane must retain exactly the same projected scale.
+ Pose lens;lens.position={{0,0,0}};lens.fov=60;
+ auto d1=dolly_zoom(lens,90,.5);
+ check(d1.pose.position[2]>0&&d1.focus<.5,"Widening dollies forward");
+ auto clip_before=clip(lens,view(lens,18,0,90),1);
+ auto clip_after=clip(d1.pose,view(d1.pose,18,0,90),1);
+ check(near(clip_before[0]/clip_before[3],clip_after[0]/clip_after[3]),"Dolly framing invariant");
+ auto d2=dolly_zoom(d1.pose,30,d1.focus);
+ auto direct=dolly_zoom(lens,30,.5);
+ check(near(d2.pose.position[2],direct.pose.position[2])&&near(d2.focus,direct.focus),"Repeated dolly edits keep one reference plane");
+ lens.yaw=90;lens.pitch=30;auto angled=dolly_zoom(lens,90,.5);
+ check(angled.pose.position[0]>0&&angled.pose.position[1]>0&&near(angled.pose.position[2],0),"Dolly follows view direction");
+ lens.position={{29.99,0,0}};auto limited=dolly_zoom(lens,110,.5);
+ check(limited.pose.position[0]<=30&&limited.pose.fov<110&&limited.focus>=min_focus,"Dolly preserves framing within travel limits");
+ check(same_viewpoint(lens,lens)&&!same_viewpoint(lens,angled.pose),"Only lens-only edits may trigger a dolly");
  view_pose::Pose x,y;x.navigation_mode=y.navigation_mode=1;
  x.walk.yaw=170;y.walk.yaw=-170;x.walk.position={{0,0,-3}};y.walk.position={{1,2,3}};
  auto mid=view_pose::interpolate(x,y,0.5);
