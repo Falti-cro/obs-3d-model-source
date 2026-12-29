@@ -53,28 +53,38 @@ assert "obs_property_set_long_description(rendering_mode" in properties
 assert "obs_properties_add_text(\n        props, \"rendering_mode_info\"" not in properties
 assert "properties_ui::decorate(content,state_)" in plugin
 assert "walk_camera::pan_drag(p,widgetDelta.x(),widgetDelta.y()," in plugin
-assert 'obs_properties_add_float_slider(camera,"walk_fov","Field of View (Walk, °)",20.0,110.0,0.1)' in properties
-assert 'obs_properties_add_float_slider(camera,"camera_fov","Field of View (Orbit, °)",20.0,100.0,0.1)' in properties
-assert properties.index('auto *walk_fov=') < properties.index('"reset_camera_view"') < properties.index('auto *walking=')
-assert properties.count('obs_properties_add_float_slider(camera,"walk_fov"')==1
-assert 'obs_property_set_visible(walk_fov,walking_selected)' in properties
-assert 'obs_property_set_visible(orbit_fov,!walking_selected)' in properties
-assert 'obs_properties_get(props,"walk_fov"))obs_property_set_visible(fov,walk)' in plugin
-assert 'obs_properties_get(props,"camera_fov"))obs_property_set_visible(fov,!walk)' in plugin
+assert 'obs_properties_add_float_slider(walking,"walk_fov","Field of View (Walk, °)",20.0,110.0,0.1)' in properties
+assert 'obs_properties_add_float_slider(orbit,"camera_fov","Field of View (Orbit, °)",20.0,100.0,0.1)' in properties
+assert properties.index('auto *walking=') < properties.index('auto *walk_zoom=') < properties.index('auto *walk_fov=') < properties.index('"walk_camera_controls","Walk Camera"') < properties.index('"reset_camera_view"')
+assert properties.count('obs_properties_add_float_slider(walking,"walk_fov"')==1
+assert 'obs_property_set_visible(walk_props,walking_selected)' in properties
+assert 'obs_property_set_visible(orbit_props,!walking_selected)' in properties
+assert 'if(walking)obs_property_set_visible(walking,walk)' in plugin
+assert 'if(orbit)obs_property_set_visible(orbit,!walk)' in plugin
 assert 'gs_effect_set_float(data->param_walk_fov,static_cast<float>(data->walk.fov))' in plugin
 assert 'tan(walk_fov*' in shader
-assert 'obs_properties_add_float_slider(camera,"walk_zoom","Zoom (Walk)",0.10,5.0,0.01)' in properties
-assert 'obs_property_set_visible(focus,walking_selected)' in properties
+assert 'obs_properties_add_float_slider(walking,"walk_zoom","Zoom (Walk)",0.10,5.0,0.01)' in properties
+assert 'obs_properties_add_float(walking,"walk_dolly_focus","FOV Reference Distance"' in properties
+update=plugin.split("void source_update(void *opaque, obs_data_t *settings)",1)[1].split("uint32_t source_width",1)[0]
+assert 'obs_source_update_properties(' not in update
+assert 'data->camera_ui_revision->fetch_add(1,std::memory_order_release)' in update
+assert 'refreshDollyControls()' in plugin and 'refreshCameraSliders(true)' in plugin
+assert 'properties_ui::syncNumericControl(spin,doubleSlider,value)' in plugin
+assert 'QApplication::mouseButtons()!=Qt::NoButton' in plugin
+assert 'setting="walk_dolly_focus"' in plugin
 assert 'obs_data_set_default_double(settings,"walk_zoom",1.0)' in plugin
 assert 'walk_dolly_zoom' not in plugin
 assert 'walk_camera::same_viewpoint(data->walk,requested_walk)' in plugin
 assert '!reset_walk&&!path_changed&&!restoring_snapshot&&!was_transitioning' in plugin
 assert 'write_walk_settings(settings,result.pose)' in plugin
-assert 'obs_data_set_double(settings,"walk_dolly_focus",result.focus)' in plugin
-assert 'result.pose.zoom=requested_walk.zoom' in plugin
-assert 'float focal=walk_zoom/max(tan(walk_fov*' in shader
-assert 'gs_effect_set_float(data->param_walk_zoom,static_cast<float>(data->walk.zoom))' in plugin
+assert 'obs_data_set_double(settings,"walk_dolly_focus",p.focus)' in plugin
+assert 'walk_camera::distance_zoom(data->walk,requested_walk.zoom,requested_walk.focus)' in plugin
+assert 'walk_camera::dolly_zoom(zoomed.pose,requested_walk.fov,zoomed.focus)' in plugin
+assert 'float focal=1.0/max(tan(walk_fov*' in shader and 'uniform float walk_zoom' not in shader
+assert 'param_walk_zoom' not in plugin
 assert 'put("walk_zoom",p.walk.zoom)' in plugin
 assert 'p.walk.zoom=number("walk_zoom")' in plugin
-assert plugin.index("auto result=walk_camera::dolly_zoom") < plugin.index("obs_data_t *new_snapshot = create_settings_snapshot(settings)",plugin.index("auto result=walk_camera::dolly_zoom"))
+assert 'put("walk_dolly_focus",p.walk.focus)' in plugin
+assert 'p.walk.focus=number("walk_dolly_focus")' in plugin
+assert plugin.index("const auto result=walk_camera::dolly_zoom") < plugin.index("obs_data_t *new_snapshot = create_settings_snapshot(settings)",plugin.index("const auto result=walk_camera::dolly_zoom"))
 print("Walk and properties source contracts passed")

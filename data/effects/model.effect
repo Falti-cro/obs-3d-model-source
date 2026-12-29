@@ -25,7 +25,6 @@ uniform float walk_z;
 uniform float walk_yaw;
 uniform float walk_pitch;
 uniform float walk_fov;
-uniform float walk_zoom;
 uniform float light_x;
 uniform float light_y;
 uniform float light_z;
@@ -147,7 +146,7 @@ float3 WalkView(float3 p) {
     return WalkRotate(p);
 }
 float4 WalkClip(float3 p) {
-    float focal=walk_zoom/max(tan(walk_fov*0.00872664625997),0.0001);
+    float focal=1.0/max(tan(walk_fov*0.00872664625997),0.0001);
     float aspect=max(width,1.0)/max(height,1.0);
     float nearPlane=2.0;
     float farPlane=50000.0;

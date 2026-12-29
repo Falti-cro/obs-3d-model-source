@@ -33,12 +33,39 @@ int main() {
  p.yaw=0;p.fov=30;auto narrow=clip(p,{{1,0,100}},1);
  p.fov=90;auto wide=clip(p,{{1,0,100}},1);
  check(narrow[0]/narrow[3]>wide[0]/wide[3]&&near(narrow[2],wide[2])&&near(narrow[3],wide[3]),"Lens projection changes angle");
- p.zoom=2;auto zoomed=clip(p,{{1,0,100}},1);
- check(near(zoomed[0],2*wide[0])&&near(zoomed[2],wide[2])&&near(zoomed[3],wide[3]),"Zoom magnifies independently of perspective/depth");
+ p.zoom=2;auto no_digital=clip(p,{{1,0,100}},1);
+ check(near(no_digital[0],wide[0])&&near(no_digital[3],wide[3]),"Zoom setting alone never scales projection");
  p.zoom=0;check(near(sanitized(p).zoom,1),"Legacy missing Walk zoom defaults to 1x");
 
  // The real reference plane must retain exactly the same projected scale.
  Pose lens;lens.position={{0,0,0}};lens.fov=60;
+ auto zoomed=distance_zoom(lens,2.0,.5);
+ check(near(zoomed.pose.fov,lens.fov)&&near(zoomed.pose.position[2],.25)&&near(zoomed.focus,.25),"Zoom travels toward reference at fixed FOV");
+ auto zoom_before=clip(lens,view(lens,18,0,90),1);
+ auto zoom_after=clip(zoomed.pose,view(zoomed.pose,18,0,90),1);
+ check(near(zoom_after[0]/zoom_after[3],2*zoom_before[0]/zoom_before[3]),"Zoom doubles size at reference plane");
+ auto unzoom=distance_zoom(zoomed.pose,1.0,zoomed.focus);
+ check(near(unzoom.pose.position[2],lens.position[2])&&near(unzoom.focus,.5),"Zoom reverses physical travel");
+ auto z2=distance_zoom(zoomed.pose,4.0,zoomed.focus);
+ auto direct_z=distance_zoom(lens,4.0,.5);
+ check(near(z2.pose.position[2],direct_z.pose.position[2]),"Repeated zoom preserves reference plane");
+ // Numerical regression of Andy's four Orbit screenshots. Match the exact
+ // Orbit projection above its special near clamp using real Walk camera depth.
+ const double F=540.0/std::tan(20*pi/360.0);
+ Pose jet;jet.fov=20;jet.zoom=1.96;jet.focus=F/(jet.zoom*world_scale);
+ jet.position={{0,0,-jet.focus}};
+ auto check_orbit=[&](const Pose& q) {
+     const double focal=540.0/std::tan(q.fov*pi/360.0);
+     for(const double depth:{-75.0,0.0,75.0}) {
+         const double orbit=35.0*q.zoom*focal/(focal+q.zoom*depth);
+         const auto walk=clip(q,view(q,35,0,depth),1.0);
+         check(near(orbit,540.0*walk[0]/walk[3]),"Walk matches Orbit projection");
+     }
+ };
+ check_orbit(jet);
+ auto jet2=distance_zoom(jet,4.54,jet.focus);check_orbit(jet2.pose);
+ auto jet3=dolly_zoom(jet2.pose,29.5,jet2.focus);check_orbit(jet3.pose);
+ auto jet4=dolly_zoom(jet3.pose,76.8,jet3.focus);check_orbit(jet4.pose);
  auto d1=dolly_zoom(lens,90,.5);
  check(d1.pose.position[2]>0&&d1.focus<.5,"Widening dollies forward");
  auto clip_before=clip(lens,view(lens,18,0,90),1);
@@ -54,11 +81,11 @@ int main() {
  check(same_viewpoint(lens,lens)&&!same_viewpoint(lens,angled.pose),"Only lens-only edits may trigger a dolly");
  view_pose::Pose x,y;x.navigation_mode=y.navigation_mode=1;
  x.walk.yaw=170;y.walk.yaw=-170;x.walk.position={{0,0,-3}};y.walk.position={{1,2,3}};
- x.walk.zoom=1.0;y.walk.zoom=2.0;
+ x.walk.zoom=1.0;y.walk.zoom=2.0;x.walk.focus=.5;y.walk.focus=1.0;
  auto mid=view_pose::interpolate(x,y,0.5);
  check(near(mid.walk.position[0],.5)&&near(mid.walk.position[1],1)&&near(mid.walk.position[2],0),"Walk flight");
  check(near(std::abs(mid.walk.yaw),180),"Walk yaw short route");
- check(near(mid.walk.zoom,1.5),"Walk zoom interpolates between saved views");
+ check(near(mid.walk.zoom,1.5)&&near(mid.walk.focus,.75),"Walk zoom and reference interpolate between saved views");
  x.navigation_mode=0;
  check(view_pose::interpolate(x,y,.99).navigation_mode==0&&view_pose::interpolate(x,y,1).navigation_mode==1,"Mode cut");
  std::cout<<"Walk relative movement, pitch and yaw, clipping, parallax, depth, camera recalls passed\n";

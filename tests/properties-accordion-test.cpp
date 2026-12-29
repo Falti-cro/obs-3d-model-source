@@ -45,6 +45,21 @@ int main(int argc,char **argv) {
         auto *inner=new QFormLayout(plane);
         auto *enable=new QCheckBox("Enable",plane);enable->setChecked(true);
         inner->addRow(enable);pf->addRow(plane);rootForm->addRow(planes);
+        // FOV changes real camera coordinates. Update already-live native
+        // spin boxes without callbacks, rebuilding the form or losing focus.
+        auto *camera=new QGroupBox("Camera",&root);
+        auto *cameraForm=new QFormLayout(camera);
+        auto *reference=new QDoubleSpinBox(camera);
+        reference->setRange(0.02,60.0);reference->setDecimals(2);
+        int changes=0;
+        QObject::connect(reference,&QDoubleSpinBox::valueChanged,&root,[&](double){++changes;});
+        cameraForm->addRow("FOV Reference Distance",reference);
+        rootForm->addRow(camera);
+        for(int i=1;i<=200;++i)syncNumericControl(reference,nullptr,0.02+i*0.01);
+        check(changes==0&&reference->value()==2.02,"Numeric sync emits no recursive update");
+        check(cameraForm->itemAt(0,QFormLayout::FieldRole)->widget()==reference,"Same native widget retained");
+        reference->setValue(2.03);
+        check(changes==1,"User control callback remains connected");
         auto *render=new QGroupBox("Rendering & Guides",&root);
         auto *rf=new QFormLayout(render);rf->addRow(new QLabel("Rendering mode",render));
         rootForm->addRow(render);

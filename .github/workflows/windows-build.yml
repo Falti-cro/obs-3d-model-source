@@ -24,7 +24,7 @@ jobs:
       - name: Set prototype version
         shell: pwsh
         run: |
-          "PLUGIN_BUILD_VERSION=0.4.8" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PLUGIN_BUILD_VERSION=0.4.9" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # Cache the complete OBS 28.1.2 source checkout, including its
       # pinned recursive submodules. The key is stable for this immutable tag.

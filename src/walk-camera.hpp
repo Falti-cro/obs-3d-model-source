@@ -8,9 +8,10 @@ inline constexpr double pi=3.14159265358979323846;
 inline constexpr double world_scale=180.0;
 inline constexpr double near_clip=2.0;
 inline constexpr double far_clip=50000.0;
+inline constexpr double min_focus=0.02, max_focus=60.0, default_focus=0.5;
 struct Pose {
     std::array<double,3> position{{0,0,-3}};
-    double yaw=0, pitch=0, fov=60, zoom=1.0;
+    double yaw=0, pitch=0, fov=60, zoom=1.0, focus=default_focus;
 };
 inline double bounded(double x,double fallback,double lo,double hi) {
     return std::isfinite(x)?std::clamp(x,lo,hi):fallback;
@@ -23,6 +24,7 @@ inline Pose sanitized(Pose p) {
     p.pitch=bounded(p.pitch,0,-89,89);
     p.fov=bounded(p.fov,60,20,110);
     p.zoom=bounded(p.zoom>0.0?p.zoom:1.0,1.0,0.10,5.0);
+    p.focus=bounded(p.focus>0.0?p.focus:default_focus,default_focus,min_focus,max_focus);
     return p;
 }
 // Camera-local movement through world space. Settings Y is up;
@@ -43,23 +45,16 @@ inline Pose pan_drag(Pose p,double dx,double dy,double width,double height,bool 
 }
 // Dolly zoom maintains the projected scale at a reference depth, moving the
 // camera along its sightline as the physical lens angle changes.
-inline constexpr double min_focus=0.02, max_focus=60.0, default_focus=0.5;
-inline double focus_distance(double d) {return bounded(d,default_focus,min_focus,max_focus);}
+inline double focus_distance(double d) {return bounded(d>0.0?d:default_focus,default_focus,min_focus,max_focus);}
 inline bool same_viewpoint(const Pose &a,const Pose &b) {
     for(int i=0;i<3;++i)if(std::abs(a.position[i]-b.position[i])>1e-8)return false;
     return std::abs(std::remainder(a.yaw-b.yaw,360.0))<=1e-8 &&
            std::abs(a.pitch-b.pitch)<=1e-8;
 }
 struct DollyResult { Pose pose; double focus; };
-inline DollyResult dolly_zoom(Pose p,double target_fov,double focus) {
-    p=sanitized(p);
-    focus=focus_distance(focus);
-    target_fov=bounded(target_fov,p.fov,20.0,110.0);
-    const double old_tan=std::tan(p.fov*pi/360.0);
-    const double target_tan=std::tan(target_fov*pi/360.0);
-    const double desired=focus-focus*old_tan/target_tan;
-    // Do not clamp XYZ independently: preserve the sightline and stop
-    // both dolly and lens at the first travel/depth limit.
+// Clamp the travel along a single ray. Never clamp X/Y/Z independently:
+// that would shift the selected reference plane away from the view center.
+inline double bounded_travel(const Pose &p,double desired,double focus) {
     const double yaw=p.yaw*pi/180.0,pitch=p.pitch*pi/180.0;
     const std::array<double,3> forward{{std::sin(yaw)*std::cos(pitch),
         std::sin(pitch),std::cos(yaw)*std::cos(pitch)}};
@@ -70,11 +65,38 @@ inline DollyResult dolly_zoom(Pose p,double target_fov,double focus) {
         const double b=(30.0-p.position[i])/forward[i];
         lo=std::max(lo,std::min(a,b));hi=std::min(hi,std::max(a,b));
     }
-    const double travel=std::clamp(desired,lo,hi);
+    return std::clamp(desired,lo,hi);
+}
+// Orbit's zoom q places its camera at focalLength/q. For Walk, preserve the
+// physical lens and change the reference distance by the old/new zoom ratio.
+inline DollyResult distance_zoom(Pose p,double target_zoom,double focus) {
+    p=sanitized(p);
+    focus=focus_distance(focus);
+    target_zoom=bounded(target_zoom,p.zoom,0.10,5.0);
+    const double desired=focus-focus*p.zoom/target_zoom;
+    const double travel=bounded_travel(p,desired,focus);
+    const double new_focus=focus-travel;
+    auto moved=move(p,0.0,travel,0.0);
+    moved.zoom=std::abs(travel-desired)<1e-9?target_zoom:
+        bounded(p.zoom*focus/new_focus,p.zoom,0.10,5.0);
+    moved.focus=new_focus;
+    return {moved,new_focus};
+}
+// Orbit FOV changes focalLength and distance together. Reproduce that
+// physically at the current Walk reference plane, preserving its framing.
+inline DollyResult dolly_zoom(Pose p,double target_fov,double focus) {
+    p=sanitized(p);
+    focus=focus_distance(focus);
+    target_fov=bounded(target_fov,p.fov,20.0,110.0);
+    const double old_tan=std::tan(p.fov*pi/360.0);
+    const double target_tan=std::tan(target_fov*pi/360.0);
+    const double desired=focus-focus*old_tan/target_tan;
+    const double travel=bounded_travel(p,desired,focus);
     const double new_focus=focus-travel;
     auto moved=move(p,0.0,travel,0.0);
     moved.fov=std::abs(travel-desired)<1e-9?target_fov:
         bounded(360.0/pi*std::atan(focus*old_tan/new_focus),p.fov,20.0,110.0);
+    moved.focus=new_focus;
     return {moved,new_focus};
 }
 inline std::array<double,3> view(const Pose &p,double x,double y,double z) {
@@ -85,7 +107,7 @@ inline std::array<double,3> view(const Pose &p,double x,double y,double z) {
     return {{vx,y*ct+vz*st,-y*st+vz*ct}};
 }
 inline std::array<double,4> clip(const Pose &camera,const std::array<double,3>& v,double aspect) {
-    const double focal=camera.zoom/std::tan(camera.fov*pi/360.0);
+    const double focal=1.0/std::tan(camera.fov*pi/360.0);
     return {{v[0]*focal/aspect,-v[1]*focal,
              near_clip*(far_clip-v[2])/(far_clip-near_clip),v[2]}};
 }

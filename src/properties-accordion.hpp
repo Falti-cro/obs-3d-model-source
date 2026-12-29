@@ -10,11 +10,26 @@
 #include <QString>
 #include <QCursor>
 #include <QVariant>
+#include <QDoubleSpinBox>
+#include <QSignalBlocker>
+#include <QMetaObject>
 #include <algorithm>
 #include <map>
 #include <memory>
 
 namespace properties_ui {
+// Sync existing OBS controls on the GUI thread. Block notifications to
+// preserve the live WidgetInfo callbacks without firing another source update.
+inline void syncNumericControl(QDoubleSpinBox *spin,QWidget *doubleSlider,double value) {
+    if(spin) {
+        const QSignalBlocker blocker(spin);
+        spin->setValue(value);
+    }
+    if(doubleSlider) {
+        const QSignalBlocker blocker(doubleSlider);
+        QMetaObject::invokeMethod(doubleSlider,"setDoubleVal",Qt::DirectConnection,Q_ARG(double,value));
+    }
+}
 struct AccordionState {
     std::map<QString,bool> expanded;
 };
