@@ -32,7 +32,10 @@ int main() {
  check(near(turned.position[0],0)&&near(turned.position[2],.06)&&near(turned.position[1],.06),"Fine pan remains camera-relative");
  p.yaw=0;p.fov=30;auto narrow=clip(p,{{1,0,100}},1);
  p.fov=90;auto wide=clip(p,{{1,0,100}},1);
- check(narrow[0]/narrow[3]>wide[0]/wide[3]&&near(narrow[2],wide[2])&&near(narrow[3],wide[3]),"Walk FOV changes lens, not viewpoint depth");
+ check(narrow[0]/narrow[3]>wide[0]/wide[3]&&near(narrow[2],wide[2])&&near(narrow[3],wide[3]),"Lens projection changes angle");
+ p.zoom=2;auto zoomed=clip(p,{{1,0,100}},1);
+ check(near(zoomed[0],2*wide[0])&&near(zoomed[2],wide[2])&&near(zoomed[3],wide[3]),"Zoom magnifies independently of perspective/depth");
+ p.zoom=0;check(near(sanitized(p).zoom,1),"Legacy missing Walk zoom defaults to 1x");
 
  // The real reference plane must retain exactly the same projected scale.
  Pose lens;lens.position={{0,0,0}};lens.fov=60;
@@ -51,9 +54,11 @@ int main() {
  check(same_viewpoint(lens,lens)&&!same_viewpoint(lens,angled.pose),"Only lens-only edits may trigger a dolly");
  view_pose::Pose x,y;x.navigation_mode=y.navigation_mode=1;
  x.walk.yaw=170;y.walk.yaw=-170;x.walk.position={{0,0,-3}};y.walk.position={{1,2,3}};
+ x.walk.zoom=1.0;y.walk.zoom=2.0;
  auto mid=view_pose::interpolate(x,y,0.5);
  check(near(mid.walk.position[0],.5)&&near(mid.walk.position[1],1)&&near(mid.walk.position[2],0),"Walk flight");
  check(near(std::abs(mid.walk.yaw),180),"Walk yaw short route");
+ check(near(mid.walk.zoom,1.5),"Walk zoom interpolates between saved views");
  x.navigation_mode=0;
  check(view_pose::interpolate(x,y,.99).navigation_mode==0&&view_pose::interpolate(x,y,1).navigation_mode==1,"Mode cut");
  std::cout<<"Walk relative movement, pitch and yaw, clipping, parallax, depth, camera recalls passed\n";

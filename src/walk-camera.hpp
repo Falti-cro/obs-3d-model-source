@@ -10,7 +10,7 @@ inline constexpr double near_clip=2.0;
 inline constexpr double far_clip=50000.0;
 struct Pose {
     std::array<double,3> position{{0,0,-3}};
-    double yaw=0, pitch=0, fov=60;
+    double yaw=0, pitch=0, fov=60, zoom=1.0;
 };
 inline double bounded(double x,double fallback,double lo,double hi) {
     return std::isfinite(x)?std::clamp(x,lo,hi):fallback;
@@ -22,6 +22,7 @@ inline Pose sanitized(Pose p) {
     p.yaw=std::isfinite(p.yaw)?std::remainder(p.yaw,360.0):0.0;
     p.pitch=bounded(p.pitch,0,-89,89);
     p.fov=bounded(p.fov,60,20,110);
+    p.zoom=bounded(p.zoom>0.0?p.zoom:1.0,1.0,0.10,5.0);
     return p;
 }
 // Camera-local movement through world space. Settings Y is up;
@@ -84,7 +85,7 @@ inline std::array<double,3> view(const Pose &p,double x,double y,double z) {
     return {{vx,y*ct+vz*st,-y*st+vz*ct}};
 }
 inline std::array<double,4> clip(const Pose &camera,const std::array<double,3>& v,double aspect) {
-    const double focal=1.0/std::tan(camera.fov*pi/360.0);
+    const double focal=camera.zoom/std::tan(camera.fov*pi/360.0);
     return {{v[0]*focal/aspect,-v[1]*focal,
              near_clip*(far_clip-v[2])/(far_clip-near_clip),v[2]}};
 }

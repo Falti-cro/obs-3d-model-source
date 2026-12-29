@@ -75,6 +75,7 @@ inline Pose interpolate(const Pose &a, const Pose &b, double t)
     p.walk.yaw=interpolate_orbit_degrees(a.walk.yaw,b.walk.yaw,t);
     p.walk.pitch=a.walk.pitch+(b.walk.pitch-a.walk.pitch)*t;
     p.walk.fov=a.walk.fov+(b.walk.fov-a.walk.fov)*t;
+    p.walk.zoom=a.walk.zoom+(b.walk.zoom-a.walk.zoom)*t;
     return p;
 }
 } // namespace view_pose

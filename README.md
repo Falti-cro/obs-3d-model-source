@@ -6,7 +6,7 @@ A native Windows x64 OBS Studio source for rendering Wavefront OBJ and binary gl
 
 - Loads OBJ geometry and referenced MTL materials, or self-contained GLB 2.0 static models with embedded PNG/JPEG textures and node transforms.
 - Properties: collapsible sections with Saved Views first, Store/Recall side by side, individually expandable scene planes, and Rendering & Guides last. Expansion state is remembered during this OBS session, separate from source settings.
-- Navigation Mode: original Orbit controls, or separate Walk (first person) camera with true camera translation and clip-space perspective/depth. In Walk, click the preview, hold WASD for fine positioning (0.20 model units/s) or Shift for 1.0 unit/s, left-drag to look, right/middle-drag to strafe/raise or lower at one fifth of the old speed (Shift restores full speed), and wheel to dolly. The independent Walk (20–110°) and Orbit (20–100°) Field of View sliders appear immediately below Navigation Mode in the Camera section. Optional Walk Dolly Zoom (keep framing) adjusts camera distance along the viewing direction together with FOV, holding the chosen focus plane's apparent size stable. Dolly Focus Distance specifies the subject distance in normalized model units (default 0.5) and updates as the camera dollies. Normal lens-only FOV remains the default. In Walk, WASD is sampled independently of the native preview's mouse capture, even when keys are pressed after mouse-down. Movement stops on release or foreground loss. WASD is exclusive to Walk; Orbit uses its original mouse controls and sliders. The top-left Orbit / Walk selector in the Properties preview switches modes with one click, keeps both camera poses and FOV values, and stays synchronized with Navigation Mode. It is an editor-only overlay, never part of the rendered source. No collision/physics; Walk can enter any room. Separate XYZ/yaw/pitch/FOV controls and smooth same-mode saved camera flights; switching projection modes is a cut. Perspective guides remain Orbit-only.
+- Navigation Mode: original Orbit controls, or separate Walk (first person) camera with true camera translation and clip-space perspective/depth. In Walk, click the preview, hold WASD for fine positioning (0.20 model units/s) or Shift for 1.0 unit/s, left-drag to look, right/middle-drag to strafe/raise or lower at one fifth of the old speed (Shift restores full speed), and wheel to dolly. The independent Walk (20–110°) and Orbit (20–100°) Field of View sliders appear immediately below Navigation Mode in the Camera section. Walk Zoom (0.10–5.0×, default 1.0) changes magnification without moving the camera. Walk Field of View changes perspective, adjusting actual camera distance and lens angle together to keep the chosen reference plane's apparent size stable. FOV Reference Distance specifies the subject distance in normalized model units (default 0.5) and updates as the camera dollies. Zoom and FOV are independent and both are saved with the camera view. In Walk, WASD is sampled independently of the native preview's mouse capture, even when keys are pressed after mouse-down. Movement stops on release or foreground loss. WASD is exclusive to Walk; Orbit uses its original mouse controls and sliders. The top-left Orbit / Walk selector in the Properties preview switches modes with one click, keeps both camera poses and FOV values, and stays synchronized with Navigation Mode. It is an editor-only overlay, never part of the rendered source. No collision/physics; Walk can enter any room. Separate XYZ/yaw/pitch/FOV controls and smooth same-mode saved camera flights; switching projection modes is a cut. Perspective guides remain Orbit-only.
 - Supports diffuse, normal, metallic and roughness texture maps, with perspective-correct interpolation on OBJ geometry and live scene planes.
 - Loads an optional environment map.
 - Provides independent X/Y/Z controls for model position, rotation and scale.
@@ -33,7 +33,7 @@ The studio prototype is a test-only branch. Its build artifacts are available un
 - **OBS-3D-Model-Source-vX.Y.Z.zip** — portable OBS plugin package.
 - **3D-Model-Setup-vX.Y.Z.exe** — Windows installer.
 
-This test branch builds version 0.4.7 without modifying the published version. Last Known Good: [v0.3.11](https://github.com/Falti-cro/obs-3d-model-source/commit/223a32bc312a6a58b6fa62b98ac48609ae11dacf), as confirmed by Andy.
+This test branch builds version 0.4.8 without modifying the published version. Last Known Good: [v0.3.11](https://github.com/Falti-cro/obs-3d-model-source/commit/223a32bc312a6a58b6fa62b98ac48609ae11dacf), as confirmed by Andy.
 
 ## GLB test scope
 
@@ -53,7 +53,7 @@ Set-Location obs-sdk
 ./CI/build-windows.ps1 -BuildArch x64 -BuildConfiguration Release
 cmake --install build64 --config Release
 Set-Location ..
-cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.4.7"
+cmake -S . -B build-plugin -A x64 -DOBS_SDK_ROOT="$PWD/obs-sdk" -DPLUGIN_BUILD_VERSION="0.4.8"
 cmake --build build-plugin --config Release
 cmake --install build-plugin --config Release --prefix "$PWD/stage"
 ```
