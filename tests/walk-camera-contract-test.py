@@ -47,7 +47,7 @@ assert "new NavigationModeOverlay(source->source,display,dialog)" in plugin
 assert "isInsideNavigationSwitch(mouse->globalPosition())" in plugin
 assert 'walking_selected=obs_data_get_int(settings,"navigation_mode")==1' in plugin
 properties=plugin.split("obs_properties_t *source_properties(void *opaque)",1)[1]
-assert properties.index('"saved_views", "Saved Views"') < properties.index('"camera_section", "Camera"') < properties.index('"file_section", "Model & File"')
+assert properties.index('"saved_views", "Camera Flights"') < properties.index('"camera_section", "Camera"') < properties.index('"file_section", "Model & File"')
 assert properties.index('"lighting_section", "Lighting & Environment"') < properties.index('"rendering_section","Rendering & Guides"')
 assert "obs_property_set_long_description(rendering_mode" in properties
 assert "obs_properties_add_text(\n        props, \"rendering_mode_info\"" not in properties
@@ -64,21 +64,37 @@ assert 'if(orbit)obs_property_set_visible(orbit,!walk)' in plugin
 assert 'gs_effect_set_float(data->param_walk_fov,static_cast<float>(data->walk.fov))' in plugin
 assert 'tan(walk_fov*' in shader
 assert 'obs_properties_add_float_slider(walking,"walk_zoom","Zoom (Walk)",0.10,5.0,0.01)' in properties
-assert 'obs_properties_add_float(walking,"walk_dolly_focus","FOV Reference Distance"' in properties
+assert 'obs_properties_add_float(walking,"walk_dolly_focus"' not in properties
+assert '"Shot 1", "Shot 2", "Shot 3"' in properties
 update=plugin.split("void source_update(void *opaque, obs_data_t *settings)",1)[1].split("uint32_t source_width",1)[0]
 assert 'obs_source_update_properties(' not in update
 assert 'data->camera_ui_revision->fetch_add(1,std::memory_order_release)' in update
-assert 'refreshDollyControls()' in plugin and 'refreshCameraSliders(true)' in plugin
+assert 'refreshDollyControls()' in plugin and 'refreshCameraSliders();' in plugin
 assert 'properties_ui::syncNumericControl(spin,doubleSlider,value)' in plugin
 assert 'QApplication::mouseButtons()!=Qt::NoButton' in plugin
-assert 'setting="walk_dolly_focus"' in plugin
+# Every numeric control that a recall modifies is refreshed in-place.
+for key in ("camera_orbit_x","camera_orbit_y","camera_zoom","camera_fov","camera_pan_x","camera_pan_y","camera_height","camera_tilt",
+            "walk_x","walk_y","walk_z","walk_yaw","walk_pitch","walk_zoom","walk_fov","position_x","position_y","position_z","rotation_x","rotation_y","rotation_z"):
+    refresh=plugin.split("void refreshCameraSliders()",1)[1].split("void finishInteraction",1)[0]
+    assert key in refresh,key
+persist=plugin.split("void persist_current_view(ModelSource *data)",1)[1].split("void autorotate_hotkey",1)[0]
+assert 'data->camera_ui_revision->fetch_add(1,std::memory_order_release)' in persist
+assert 'data->settings_orientation=data->orientation' in persist
+assert 'data->settings_rotation[i]=static_cast<float>(target.rotation_controls[i])' in persist
+assert 'obs_source_update_properties(' not in persist
+assert 'put("rx_control",p.rotation_controls[0])' in plugin
+assert 'p.has_rotation_controls=obs_data_has_user_value' in plugin
 assert 'obs_data_set_default_double(settings,"walk_zoom",1.0)' in plugin
 assert 'walk_dolly_zoom' not in plugin
 assert 'walk_camera::same_viewpoint(data->walk,requested_walk)' in plugin
 assert '!reset_walk&&!path_changed&&!restoring_snapshot&&!was_transitioning' in plugin
 assert 'write_walk_settings(settings,result.pose)' in plugin
 assert 'obs_data_set_double(settings,"walk_dolly_focus",p.focus)' in plugin
-assert 'walk_camera::distance_zoom(data->walk,requested_walk.zoom,requested_walk.focus)' in plugin
+assert 'walk_camera::distance_zoom(data->walk,requested_walk.zoom,focus)' in plugin
+assert 'data->walk_focus_valid?data->walk.focus:automatic_walk_focus(data,data->walk)' in plugin
+assert 'walk_focus::pick(r,data->mesh,data->walk_focus_bounds,planes)' in plugin
+assert 'data->walk_focus_bounds=walk_focus::build_bounds(data->mesh)' in plugin
+assert 'data->walk_focus_valid=false' in plugin
 assert 'walk_camera::dolly_zoom(zoomed.pose,requested_walk.fov,zoomed.focus)' in plugin
 assert 'float focal=1.0/max(tan(walk_fov*' in shader and 'uniform float walk_zoom' not in shader
 assert 'param_walk_zoom' not in plugin

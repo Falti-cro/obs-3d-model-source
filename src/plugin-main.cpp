@@ -55,6 +55,7 @@
 #include "depth-range.hpp"
 #include "scene-planes.hpp"
 #include "walk-input.hpp"
+#include "walk-focus.hpp"
 #include "properties-accordion.hpp"
 
 namespace {
@@ -374,6 +375,8 @@ struct ModelSource {
     // Video updates only publish a revision. The editor consumes it on the
     // GUI thread and updates existing widgets without rebuilding Properties.
     std::shared_ptr<std::atomic<uint64_t>> camera_ui_revision=std::make_shared<std::atomic<uint64_t>>(0);
+    std::vector<walk_focus::Bounds> walk_focus_bounds;
+    bool walk_focus_valid=false;
     float camera_orbit_x = 0.0f;
     float camera_orbit_y = 0.0f;
     float camera_zoom = 1.0f;
@@ -1336,7 +1339,7 @@ private:
         // callbacks cannot touch released ModelSource data during teardown.
         auto *source=obs_weak_source_get_source(camera_ui_weak_);
         if(!source)return;
-        refreshCameraSliders(true);
+        refreshCameraSliders();
         camera_ui_seen_=revision;
         obs_source_release(source);
     }
@@ -1452,7 +1455,7 @@ private:
         obs_data_release(settings);
     }
 
-    void refreshCameraSliders(bool dollyOnly=false)
+    void refreshCameraSliders()
     {
         if (!source_ || !source_->source || !obsQtDisplay_)
             return;
@@ -1497,13 +1500,15 @@ private:
                     else if (label->text() == QStringLiteral("Field of View (Walk, °)"))setting="walk_fov";
                     else if (label->text() == QStringLiteral("Zoom (Walk)"))setting="walk_zoom";
                     else if (label->text() == QStringLiteral("Field of View (Orbit, °)"))setting="camera_fov";
-                    else if (label->text() == QStringLiteral("FOV Reference Distance"))setting="walk_dolly_focus";
+                    else if (label->text() == QStringLiteral("Camera Height"))setting="camera_height";
+                    else if (label->text() == QStringLiteral("Camera Tilt (degrees)"))setting="camera_tilt";
+                    else if (label->text() == QStringLiteral("Position X"))setting="position_x";
+                    else if (label->text() == QStringLiteral("Position Y"))setting="position_y";
+                    else if (label->text() == QStringLiteral("Position Z"))setting="position_z";
+                    else if (label->text() == QStringLiteral("Rotate X (local axis, relative °)"))setting="rotation_x";
+                    else if (label->text() == QStringLiteral("Rotate Y (local axis, relative °)"))setting="rotation_y";
+                    else if (label->text() == QStringLiteral("Rotate Z (local axis, relative °)"))setting="rotation_z";
                     if (!setting)
-                        continue;
-                    if(dollyOnly && std::strcmp(setting,"walk_x")!=0 &&
-                       std::strcmp(setting,"walk_y")!=0 && std::strcmp(setting,"walk_z")!=0 &&
-                       std::strcmp(setting,"walk_fov")!=0 && std::strcmp(setting,"walk_zoom")!=0 &&
-                       std::strcmp(setting,"walk_dolly_focus")!=0)
                         continue;
 
                     QLayoutItem *fieldItem = form->itemAt(row, QFormLayout::FieldRole);
@@ -2163,7 +2168,11 @@ view_pose::Pose current_view_pose(const ModelSource *data)
     view_pose::Pose p;
     p.orientation = {data->orientation.w, data->orientation.x,
                     data->orientation.y, data->orientation.z};
-    for (int i = 0; i < 3; ++i) p.position[i] = data->position[i];
+    p.has_rotation_controls=true;
+    for (int i = 0; i < 3; ++i) {
+        p.position[i]=data->position[i];
+        p.rotation_controls[i]=data->rotation[i];
+    }
     p.pan[0] = data->camera_pan_x; p.pan[1] = data->camera_pan_y;
     p.zoom = data->camera_zoom;
     p.orbit[0] = data->camera_orbit_x; p.orbit[1] = data->camera_orbit_y;
@@ -2177,7 +2186,13 @@ void apply_view_pose(ModelSource *data, const view_pose::Pose &p)
 {
     data->orientation = normalize_quaternion({p.orientation.w, p.orientation.x,
                                                p.orientation.y, p.orientation.z});
-    for (int i = 0; i < 3; ++i) data->position[i] = static_cast<float>(p.position[i]);
+    for (int i = 0; i < 3; ++i) {
+        data->position[i]=static_cast<float>(p.position[i]);
+        if(p.has_rotation_controls) {
+            // Saved relative slider readouts, not Euler rotations.
+            data->rotation[i]=static_cast<float>(p.rotation_controls[i]);
+        }
+    }
     data->camera_pan_x = static_cast<float>(p.pan[0]);
     data->camera_pan_y = static_cast<float>(p.pan[1]);
     data->camera_zoom = static_cast<float>(p.zoom);
@@ -2199,6 +2214,10 @@ view_pose::Pose read_view_slot(obs_data_t *settings, int slot)
     view_pose::Pose p;
     p.orientation = {number("qw"), number("qx"), number("qy"), number("qz")};
     p.position[0] = number("px"); p.position[1] = number("py"); p.position[2] = number("pz");
+    p.has_rotation_controls=obs_data_has_user_value(settings,(prefix+"rx_control").c_str())&&
+        obs_data_has_user_value(settings,(prefix+"ry_control").c_str())&&
+        obs_data_has_user_value(settings,(prefix+"rz_control").c_str());
+    p.rotation_controls[0]=number("rx_control");p.rotation_controls[1]=number("ry_control");p.rotation_controls[2]=number("rz_control");
     p.pan[0] = number("panx"); p.pan[1] = number("pany");
     p.zoom = number("zoom"); p.orbit[0] = number("orbitx"); p.orbit[1] = number("orbity");
     p.height = number("height"); p.tilt = number("tilt"); p.fov = number("fov");
@@ -2222,6 +2241,9 @@ void write_view_slot(obs_data_t *settings, int slot, const view_pose::Pose &p)
     put("qw", p.orientation.w); put("qx", p.orientation.x);
     put("qy", p.orientation.y); put("qz", p.orientation.z);
     put("px", p.position[0]); put("py", p.position[1]); put("pz", p.position[2]);
+    if(p.has_rotation_controls) {
+        put("rx_control",p.rotation_controls[0]);put("ry_control",p.rotation_controls[1]);put("rz_control",p.rotation_controls[2]);
+    }
     put("panx", p.pan[0]); put("pany", p.pan[1]); put("zoom", p.zoom);
     put("orbitx", p.orbit[0]); put("orbity", p.orbit[1]);
     put("height", p.height); put("tilt", p.tilt); put("fov", p.fov);
@@ -2275,6 +2297,13 @@ void persist_current_view(ModelSource *data)
     obs_data_set_double(settings, "orientation_x", target.orientation.x);
     obs_data_set_double(settings, "orientation_y", target.orientation.y);
     obs_data_set_double(settings, "orientation_z", target.orientation.z);
+    // Synchronize the relative controls and their quaternion baseline together.
+    // Never derive Euler angles or change the proven rotation math.
+    obs_data_set_double(settings,"rotation_x",target.rotation_controls[0]);
+    obs_data_set_double(settings,"rotation_y",target.rotation_controls[1]);
+    obs_data_set_double(settings,"rotation_z",target.rotation_controls[2]);
+    for(int i=0;i<3;++i)data->settings_rotation[i]=static_cast<float>(target.rotation_controls[i]);
+    data->settings_orientation=data->orientation;
     obs_data_set_double(settings, "camera_pan_x", target.pan[0]);
     obs_data_set_double(settings, "camera_pan_y", target.pan[1]);
     obs_data_set_double(settings, "camera_zoom", target.zoom);
@@ -2288,6 +2317,8 @@ void persist_current_view(ModelSource *data)
     // This is the source's retained settings object. Don't schedule a
     // deferred source_update that would cancel or jump a camera flight.
     obs_data_release(settings);
+    data->walk_focus_valid=false;
+    data->camera_ui_revision->fetch_add(1,std::memory_order_release);
 }
 
 void autorotate_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed)
@@ -2954,6 +2985,8 @@ bool load_model(ModelSource *data)
         data->texture_missing_logged = false;
     }
     data->mesh = {};
+    data->walk_focus_bounds.clear();
+    data->walk_focus_valid=false;
     data->error.clear();
     data->vertex_count = 0;
     if (data->path.empty()) {
@@ -2975,6 +3008,7 @@ bool load_model(ModelSource *data)
         blog(LOG_INFO,"[3D Model] GLB: %zu triangles, %zu materials, %zu embedded images",data->mesh.vertices.size()/3,data->mesh.submeshes.size(),data->mesh.embedded_images.size());
         for(const auto &warning:data->mesh.warnings)blog(LOG_WARNING,"[3D Model] %s",warning.c_str());
     }
+    data->walk_focus_bounds=walk_focus::build_bounds(data->mesh);
     build_guide_edges(data);
     
 
@@ -3260,6 +3294,14 @@ void read_scene_planes(ModelSource *data, obs_data_t *settings)
         planes.push_back(std::move(p));
     }
     std::lock_guard<std::mutex> lock(data->scene_mutex);
+    bool changed=planes.size()!=data->scene_planes.size();
+    if(!changed)for(size_t i=0;i<planes.size();++i) {
+        const auto&a=planes[i];const auto&b=data->scene_planes[i];
+        if(a.name!=b.name||a.enabled!=b.enabled||a.position!=b.position||
+           a.width!=b.width||a.height!=b.height||a.yaw!=b.yaw||a.pitch!=b.pitch||
+           a.roll!=b.roll||a.debug_mode!=b.debug_mode){changed=true;break;}
+    }
+    if(changed)data->walk_focus_valid=false;
     data->scene_planes = std::move(planes);
 }
 
@@ -3368,7 +3410,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->autorotate_hotkeys[i] = obs_hotkey_register_source(source, hotkey_names[i], hotkey_descriptions[i], autorotate_hotkey, &data->hotkey_contexts[i]);
     }
     const char *view_names[] = {"obs_3d_model_source.view_1", "obs_3d_model_source.view_2", "obs_3d_model_source.view_3"};
-    const char *view_descriptions[] = {"Recall 3D Model View 1", "Recall 3D Model View 2", "Recall 3D Model View 3"};
+    const char *view_descriptions[] = {"Recall 3D Model Shot 1", "Recall 3D Model Shot 2", "Recall 3D Model Shot 3"};
     for (int i = 0; i < 3; ++i) {
         data->view_hotkey_contexts[i] = {data, i};
         data->view_hotkeys[i] = obs_hotkey_register_source(source, view_names[i], view_descriptions[i], view_hotkey, &data->view_hotkey_contexts[i]);
@@ -3621,6 +3663,32 @@ void source_destroy(void *opaque)
     delete data;
 }
 
+// The shader maps normalized model vertices by scale, then persistent
+// quaternion, then model translation. Transform a unit world ray inversely
+// into the same local coordinates. Its parameter remains world/model units.
+double automatic_walk_focus(ModelSource *data,const walk_camera::Pose&camera) {
+    constexpr double S=walk_camera::world_scale;
+    const auto forward=walk_camera::sightline(camera);
+    walk_focus::Ray r{{{camera.position[0]-data->position[0]/S,
+                       -camera.position[1]-data->position[1]/S,
+                        camera.position[2]-data->position[2]/S}},
+                     {{forward[0],-forward[1],forward[2]}}};
+    const auto&q=data->orientation;
+    const ModelQuaternion inverse{q.w,-q.x,-q.y,-q.z};
+    rotate_vector_by_quaternion(r.origin[0],r.origin[1],r.origin[2],inverse);
+    rotate_vector_by_quaternion(r.direction[0],r.direction[1],r.direction[2],inverse);
+    for(int i=0;i<3;++i) {
+        const double scale=data->scale[i];
+        if(!std::isfinite(scale)||std::abs(scale)<1e-8)return camera.focus;
+        r.origin[i]/=scale;r.direction[i]/=scale;
+    }
+    std::vector<scene_planes::Plane> planes;
+    {std::lock_guard<std::mutex> lock(data->scene_mutex);planes=data->scene_planes;}
+    if(auto picked=walk_focus::pick(r,data->mesh,data->walk_focus_bounds,planes))
+        return walk_camera::focus_distance(*picked);
+    return walk_camera::focus_distance(camera.focus);
+}
+
 void source_update(void *opaque, obs_data_t *settings)
 {
     auto *data = static_cast<ModelSource *>(opaque);
@@ -3733,14 +3801,23 @@ void source_update(void *opaque, obs_data_t *settings)
     bool dolly_changed=false;
     const bool reset_walk=data->skip_walk_fov_dolly.exchange(false);
     const auto requested_walk=read_walk_settings(settings);
+    if(reset_walk||path_changed||restoring_snapshot||was_transitioning||
+       data->navigation_mode!=obs_data_get_int(settings,"navigation_mode")||
+       !walk_camera::same_viewpoint(data->walk,requested_walk))
+        data->walk_focus_valid=false;
     if(!reset_walk&&!path_changed&&!restoring_snapshot&&!was_transitioning&&
        data->navigation_mode==1&&obs_data_get_int(settings,"navigation_mode")==1&&
        walk_camera::same_viewpoint(data->walk,requested_walk)&&
        (std::abs(requested_walk.fov-data->walk.fov)>1e-8 ||
         std::abs(requested_walk.zoom-data->walk.zoom)>1e-8)) {
-        const auto zoomed=walk_camera::distance_zoom(data->walk,requested_walk.zoom,requested_walk.focus);
+        // One center-ray pick after independent camera/model movement. During
+        // repeated lens edits the updated reference distance stays attached
+        // to the chosen point; never recast on every slider tick.
+        const double focus=data->walk_focus_valid?data->walk.focus:automatic_walk_focus(data,data->walk);
+        const auto zoomed=walk_camera::distance_zoom(data->walk,requested_walk.zoom,focus);
         const auto result=walk_camera::dolly_zoom(zoomed.pose,requested_walk.fov,zoomed.focus);
         write_walk_settings(settings,result.pose);
+        data->walk_focus_valid=true;
         dolly_changed=true;
     }
     // Snapshot after new-file defaults and any dolly compensation were applied.
@@ -3886,6 +3963,7 @@ void source_update(void *opaque, obs_data_t *settings)
         }
     }
     if (transform_changed) {
+        data->walk_focus_valid=false;
         //      "[3D Model] Active transform: position=(%.4f, %.4f, %.4f) px, rotation=(%.4f, %.4f, %.4f) deg, scale=(%.4f, %.4f, %.4f).",
         //      data->position[0], data->position[1], data->position[2],
         //      data->rotation[0], data->rotation[1], data->rotation[2],
@@ -4653,7 +4731,7 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_t *props = obs_properties_create();
 
     obs_properties_t *views = obs_properties_create();
-    const char *view_labels[] = {"View 1", "View 2", "View 3"};
+    const char *view_labels[] = {"Shot 1", "Shot 2", "Shot 3"};
     for (int i = 0; i < 3; ++i) {
         if (data) data->view_hotkey_contexts[i] = {data, i};
         const std::string id = "save_view_" + std::to_string(i + 1);
@@ -4661,7 +4739,7 @@ obs_properties_t *source_properties(void *opaque)
         obs_properties_add_button2(views, id.c_str(), label.c_str(), save_view_clicked,
                                    data ? &data->view_hotkey_contexts[i] : nullptr);
         const std::string recall_id = "recall_view_" + std::to_string(i + 1);
-        const std::string recall_label = std::string("Recall View ") + std::to_string(i + 1);
+        const std::string recall_label = std::string("Recall Shot ") + std::to_string(i + 1);
         obs_properties_add_button2(views, recall_id.c_str(), recall_label.c_str(),
                                    recall_view_clicked,
                                    data ? &data->view_hotkey_contexts[i] : nullptr);
@@ -4669,7 +4747,7 @@ obs_properties_t *source_properties(void *opaque)
     auto *travel=obs_properties_add_float_slider(views, "view_transition_seconds", "Travel Time (seconds)", 0.1, 10.0, 0.1);
     obs_property_set_long_description(travel,
         "Set three recall hotkeys in OBS Settings > Hotkeys. Each view stores model orientation, position and camera mode/pose. Flights within a mode are smooth; switching projection modes is a cut.");
-    obs_properties_add_group(props, "saved_views", "Saved Views", OBS_GROUP_NORMAL, views);
+    obs_properties_add_group(props, "saved_views", "Camera Flights", OBS_GROUP_NORMAL, views);
 
     // Camera section: direct mouse orbit plus a reliable return to the
     // initial view. Orbit pitch/yaw remain available for precise adjustments.
@@ -4691,13 +4769,10 @@ obs_properties_t *source_properties(void *opaque)
     auto *orbit_props=obs_properties_add_group(camera,"orbit_camera_controls","Orbit Camera",OBS_GROUP_NORMAL,orbit);
     auto *walking=obs_properties_create();
     auto *walk_zoom=obs_properties_add_float_slider(walking,"walk_zoom","Zoom (Walk)",0.10,5.0,0.01);
-    obs_property_set_long_description(walk_zoom,"Move the camera closer to or farther from the reference plane at a fixed lens angle, with the same zoom-distance relationship as Orbit. Default: 1.0.");
+    obs_property_set_long_description(walk_zoom,"Move the camera closer to or farther from the centered subject at a fixed lens angle, with the same zoom-distance relationship as Orbit. Default: 1.0.");
     auto *walk_fov=obs_properties_add_float_slider(walking,"walk_fov","Field of View (Walk, °)",20.0,110.0,0.1);
-    obs_property_set_long_description(walk_fov,"Change perspective while retaining framing at the chosen reference distance. Lens angle and actual camera distance change together. Default: 60 degrees.");
-    // Reference distance uses a precise spin box, not a nearly unusable
-    // 0.02-to-60 slider when typical studio distances are less than one unit.
-    auto *focus=obs_properties_add_float(walking,"walk_dolly_focus","FOV Reference Distance",walk_camera::min_focus,walk_camera::max_focus,0.01);
-    obs_property_set_long_description(focus,"Distance along the viewing direction to the subject to keep the same size, in normalized model units. Choose a nearer or farther reference plane; it tracks the new distance during Zoom and FOV adjustment.");
+    obs_property_set_long_description(walk_fov,"Change perspective while retaining framing of the automatically chosen centered subject. Lens angle and actual camera distance change together. Default: 60 degrees.");
+    // FOV reference is picked at the center automatically and kept internal.
     obs_properties_add_float_slider(walking,"walk_x","Walk X",-30.0,30.0,0.01);
     obs_properties_add_float_slider(walking,"walk_y","Walk Y (height)",-30.0,30.0,0.01);
     obs_properties_add_float_slider(walking,"walk_z","Walk Z",-30.0,30.0,0.01);

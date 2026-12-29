@@ -1,5 +1,6 @@
 #include "../src/walk-camera.hpp"
 #include "../src/view-pose.hpp"
+#include "../src/walk-focus.hpp"
 #include <iostream>
 #include <cstdlib>
 static void check(bool b,const char *label) {if(!b){std::cerr<<label<<"\n";std::exit(1);}}
@@ -66,6 +67,38 @@ int main() {
  auto jet2=distance_zoom(jet,4.54,jet.focus);check_orbit(jet2.pose);
  auto jet3=dolly_zoom(jet2.pose,29.5,jet2.focus);check_orbit(jet3.pose);
  auto jet4=dolly_zoom(jet3.pose,76.8,jet3.focus);check_orbit(jet4.pose);
+ view_pose::Pose flightA,flightB;
+ flightA.navigation_mode=flightB.navigation_mode=1;
+ flightA.walk=jet3.pose;flightB.walk=jet4.pose;
+ for(int i=1;i<100;++i) {
+    auto flying=view_pose::interpolate(flightA,flightB,i/100.0);
+    auto viewA=clip(flightA.walk,view(flightA.walk,35,0,0),1);
+    auto viewMid=clip(flying.walk,view(flying.walk,35,0,0),1);
+    check(near(viewA[0]/viewA[3],viewMid[0]/viewMid[3]),"Coupled FOV flight keeps framing");
+ }
+ // Ray pick uses the nearest opaque model surface or selected live plane.
+ obj::Mesh focusMesh;obj::Material opaque,glass;opaque.name="opaque";glass.name="glass";glass.gltf_alpha_mode=3;
+ focusMesh.materials={opaque,glass};
+ auto triangle=[](float depth,const char*material) {
+     obj::Submesh m;m.material_name=material;
+     for(auto xy:std::array<std::array<float,2>,3>{{{{-1,-1}},{{1,-1}},{{0,1}}}}) {
+         obj::Vertex v;v.position={{xy[0],xy[1],depth}};m.vertices.push_back(v);
+     }
+     return m;
+ };
+ focusMesh.submeshes={triangle(3,"opaque"),triangle(.5f,"glass"),triangle(2,"opaque")};
+ auto bounds=walk_focus::build_bounds(focusMesh);
+ walk_focus::Ray ray{{{0,0,0}},{{0,0,1}}};
+ auto hit=walk_focus::pick(ray,focusMesh,bounds,{});
+ check(hit&&near(*hit,2),"Nearest opaque surface, transparent glass skipped");
+ scene_planes::Plane plane;plane.enabled=true;plane.name="live";plane.position={{0,0,1}};
+ auto planeHit=walk_focus::pick(ray,focusMesh,bounds,{plane});
+ check(planeHit&&near(*planeHit,1),"Live plane is picked in front of geometry");
+ ray.origin[0]=10;check(!walk_focus::pick(ray,focusMesh,bounds,{}),"Empty center falls back");
+ ray.origin[0]=0;ray.direction[2]=.5;
+ auto nonUnit=walk_focus::pick(ray,focusMesh,bounds,{});
+ check(nonUnit&&near(*nonUnit,4),"Inverse-scaled ray parameter remains world distance");
+ check(!walk_focus::pick(ray,focusMesh,bounds,{},std::chrono::milliseconds(0)),"Time-budget timeout fallback");
  auto d1=dolly_zoom(lens,90,.5);
  check(d1.pose.position[2]>0&&d1.focus<.5,"Widening dollies forward");
  auto clip_before=clip(lens,view(lens,18,0,90),1);
@@ -82,10 +115,14 @@ int main() {
  view_pose::Pose x,y;x.navigation_mode=y.navigation_mode=1;
  x.walk.yaw=170;y.walk.yaw=-170;x.walk.position={{0,0,-3}};y.walk.position={{1,2,3}};
  x.walk.zoom=1.0;y.walk.zoom=2.0;x.walk.focus=.5;y.walk.focus=1.0;
+ x.has_rotation_controls=y.has_rotation_controls=true;
+ x.rotation_controls[0]=350;y.rotation_controls[0]=10;
  auto mid=view_pose::interpolate(x,y,0.5);
  check(near(mid.walk.position[0],.5)&&near(mid.walk.position[1],1)&&near(mid.walk.position[2],0),"Walk flight");
  check(near(std::abs(mid.walk.yaw),180),"Walk yaw short route");
  check(near(mid.walk.zoom,1.5)&&near(mid.walk.focus,.75),"Walk zoom and reference interpolate between saved views");
+ check(mid.has_rotation_controls&&near(mid.rotation_controls[0],360),"Relative control metadata short path");
+ check(near(view_pose::interpolate(x,y,1).rotation_controls[0],10),"Relative control metadata exact endpoint");
  x.navigation_mode=0;
  check(view_pose::interpolate(x,y,.99).navigation_mode==0&&view_pose::interpolate(x,y,1).navigation_mode==1,"Mode cut");
  std::cout<<"Walk relative movement, pitch and yaw, clipping, parallax, depth, camera recalls passed\n";

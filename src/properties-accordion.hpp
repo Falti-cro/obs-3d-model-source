@@ -41,7 +41,7 @@ inline void pairSavedViewButtons(QGroupBox *box) {
     auto *form=qobject_cast<QFormLayout *>(box->layout());
     if(!form)return;
     for(int n=1;n<=3;++n) {
-        const auto title=QStringLiteral("View %1").arg(n);
+        const auto title=QStringLiteral("Shot %1").arg(n);
         QPushButton *store=nullptr,*recall=nullptr;
         for(auto *button:box->findChildren<QPushButton *>(QString(),Qt::FindDirectChildrenOnly)) {
             if(button->text()==QStringLiteral("Store Current as ")+title)store=button;
@@ -76,7 +76,7 @@ inline void pairSavedViewButtons(QGroupBox *box) {
 }
 
 inline bool eligibleTitle(const QString &title) {
-    return title==QStringLiteral("Saved Views")||title==QStringLiteral("Camera")||
+    return title==QStringLiteral("Camera Flights")||title==QStringLiteral("Camera")||
            title==QStringLiteral("Model & File")||title==QStringLiteral("Live OBS Scene Planes")||
            title==QStringLiteral("Model Transform")||title==QStringLiteral("Lighting & Environment")||
            title==QStringLiteral("Rendering & Guides")||title.startsWith(QStringLiteral("Scene Plane "));
@@ -95,7 +95,7 @@ inline void installCollapsibleGroup(QGroupBox *group,const std::shared_ptr<Accor
     form->getWidgetPosition(group,&row,&role);
     if(row<0||role!=QFormLayout::SpanningRole)return;
     group->setProperty("3dModelAccordionInstalled",true);
-    if(title==QStringLiteral("Saved Views"))pairSavedViewButtons(group);
+    if(title==QStringLiteral("Camera Flights"))pairSavedViewButtons(group);
     const auto item=form->takeRow(group);
     delete item.labelItem;delete item.fieldItem;
     auto *header=new QToolButton(group->parentWidget());
@@ -112,7 +112,7 @@ inline void installCollapsibleGroup(QGroupBox *group,const std::shared_ptr<Accor
     form->insertRow(row,header);
     form->insertRow(row+1,group);
     const auto it=state->expanded.find(title);
-    const bool open=it==state->expanded.end()?title==QStringLiteral("Saved Views"):it->second;
+    const bool open=it==state->expanded.end()?title==QStringLiteral("Camera Flights"):it->second;
     header->setChecked(open);
     auto apply=[group,header,state,title](bool expanded) {
         state->expanded[title]=expanded;

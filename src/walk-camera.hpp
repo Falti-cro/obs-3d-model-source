@@ -99,6 +99,33 @@ inline DollyResult dolly_zoom(Pose p,double target_fov,double focus) {
     moved.focus=new_focus;
     return {moved,new_focus};
 }
+// Couple interpolation only for two shots that genuinely share the same
+// reference point and sightline (i.e. an actual zoom/FOV-only move).
+inline std::array<double,3> sightline(const Pose&p) {
+    const double y=p.yaw*pi/180.0,t=p.pitch*pi/180.0;
+    return {{std::sin(y)*std::cos(t),std::sin(t),std::cos(y)*std::cos(t)}};
+}
+inline void preserve_coupled_flight(Pose &p,const Pose&a,const Pose&b,double t) {
+    if(t<=0||t>=1)return;
+    const auto da=sightline(a),db=sightline(b);
+    std::array<double,3> anchor{};
+    for(int i=0;i<3;++i) {
+        if(std::abs(da[i]-db[i])>1e-7)return;
+        anchor[i]=a.position[i]+da[i]*a.focus;
+        if(std::abs(anchor[i]-(b.position[i]+db[i]*b.focus))>1e-6)return;
+    }
+    const double c0=a.focus*std::tan(a.fov*pi/360.0)*a.zoom;
+    const double c1=b.focus*std::tan(b.fov*pi/360.0)*b.zoom;
+    if(std::abs(c0-c1)>std::max(1e-6,std::abs(c0)*1e-5))return;
+    const double focus=c0/(std::tan(p.fov*pi/360.0)*p.zoom);
+    if(!std::isfinite(focus)||focus<min_focus||focus>max_focus)return;
+    std::array<double,3> pos{};
+    for(int i=0;i<3;++i) {
+        pos[i]=anchor[i]-da[i]*focus;
+        if(pos[i]<-30.0||pos[i]>30.0)return;
+    }
+    p.position=pos;p.focus=focus;
+}
 inline std::array<double,3> view(const Pose &p,double x,double y,double z) {
     x-=p.position[0]*world_scale; y+=p.position[1]*world_scale; z-=p.position[2]*world_scale;
     const double sy=std::sin(p.yaw*pi/180.0),cy=std::cos(p.yaw*pi/180.0);

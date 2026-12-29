@@ -28,11 +28,11 @@ int main(int argc,char **argv) {
     for(int rebuild=0;rebuild<2;++rebuild) {
         QWidget root;
         auto *rootForm=new QFormLayout(&root);
-        auto *views=new QGroupBox("Saved Views",&root);
+        auto *views=new QGroupBox("Camera Flights",&root);
         auto *vf=new QFormLayout(views);
         for(int i=1;i<=3;++i) {
-            auto *store=new QPushButton(QString("Store Current as View %1").arg(i),views);
-            auto *recall=new QPushButton(QString("Recall View %1").arg(i),views);
+            auto *store=new QPushButton(QString("Store Current as Shot %1").arg(i),views);
+            auto *recall=new QPushButton(QString("Recall Shot %1").arg(i),views);
             vf->addRow(nullptr,store);vf->addRow(nullptr,recall);
             QObject::connect(store,&QPushButton::clicked,&root,[&]{++stores;});
             QObject::connect(recall,&QPushButton::clicked,&root,[&]{++recalls;});
@@ -53,7 +53,7 @@ int main(int argc,char **argv) {
         reference->setRange(0.02,60.0);reference->setDecimals(2);
         int changes=0;
         QObject::connect(reference,&QDoubleSpinBox::valueChanged,&root,[&](double){++changes;});
-        cameraForm->addRow("FOV Reference Distance",reference);
+        cameraForm->addRow("Walk X",reference);
         rootForm->addRow(camera);
         for(int i=1;i<=200;++i)syncNumericControl(reference,nullptr,0.02+i*0.01);
         check(changes==0&&reference->value()==2.02,"Numeric sync emits no recursive update");
@@ -65,7 +65,7 @@ int main(int argc,char **argv) {
         rootForm->addRow(render);
         decorate(&root,state);
         decorate(&root,state); // idempotent on same container
-        auto *viewsHeader=header(root,"Saved Views");
+        auto *viewsHeader=header(root,"Camera Flights");
         auto *planesHeader=header(root,"Live OBS Scene Planes");
         auto *planeHeader=header(root,"Scene Plane 1");
         auto *renderHeader=header(root,"Rendering & Guides");

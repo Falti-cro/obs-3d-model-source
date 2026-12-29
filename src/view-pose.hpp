@@ -9,6 +9,9 @@ struct Quaternion { double w = 1.0, x = 0.0, y = 0.0, z = 0.0; };
 struct Pose {
     Quaternion orientation;
     double position[3]{};
+    // Relative slider readouts are metadata only; orientation remains quaternion-based.
+    double rotation_controls[3]{};
+    bool has_rotation_controls=false;
     double pan[2]{};
     double zoom = 1.0;
     double orbit[2]{};
@@ -63,6 +66,9 @@ inline Pose interpolate(const Pose &a, const Pose &b, double t)
     p.navigation_mode=a.navigation_mode;
     p.orientation = slerp(a.orientation, b.orientation, t);
     for (int i=0; i<3; ++i) p.position[i] = a.position[i] + (b.position[i]-a.position[i])*t;
+    p.has_rotation_controls=a.has_rotation_controls&&b.has_rotation_controls;
+    if(p.has_rotation_controls)for(int i=0;i<3;++i)
+        p.rotation_controls[i]=interpolate_orbit_degrees(a.rotation_controls[i],b.rotation_controls[i],t);
     for (int i=0; i<2; ++i) {
         p.pan[i] = a.pan[i] + (b.pan[i]-a.pan[i])*t;
         p.orbit[i] = interpolate_orbit_degrees(a.orbit[i], b.orbit[i], t);
@@ -77,6 +83,7 @@ inline Pose interpolate(const Pose &a, const Pose &b, double t)
     p.walk.fov=a.walk.fov+(b.walk.fov-a.walk.fov)*t;
     p.walk.zoom=a.walk.zoom+(b.walk.zoom-a.walk.zoom)*t;
     p.walk.focus=a.walk.focus+(b.walk.focus-a.walk.focus)*t;
+    if(p.navigation_mode==1)walk_camera::preserve_coupled_flight(p.walk,a.walk,b.walk,t);
     return p;
 }
 } // namespace view_pose
