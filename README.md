@@ -1,51 +1,72 @@
-# 3D Model
+# 3D Model for OBS Studio
 
-A native Windows x64 OBS Studio source for rendering Wavefront OBJ and binary glTF (GLB) static models.
+A native Windows x64 OBS source for bringing interactive 3D models and live OBS scenes together in a single virtual set. Load a model, place your camera, and use OBS to switch between camera shots without running a separate 3D application.
 
 ## Features
 
-- Loads OBJ geometry and referenced MTL materials, or self-contained GLB 2.0 static models with embedded PNG/JPEG textures and node transforms.
-- Properties: collapsible sections with Camera Flights first, Store/Recall side by side, individually expandable scene planes, and Rendering & Guides last. Expansion state is remembered during this OBS session, separate from source settings.
-- Navigation Mode: original Orbit controls, or separate Walk (first person) camera with true camera translation and clip-space perspective/depth. In Walk, click the preview, hold WASD for fine positioning (0.20 model units/s) or Shift for 1.0 unit/s, left-drag to look, right/middle-drag to strafe/raise or lower at one fifth of the old speed (Shift restores full speed), and wheel to dolly. The independent Walk (20–110°) and Orbit (20–100°) Field of View sliders appear immediately below Navigation Mode under the relevant Orbit Camera or Walk Camera heading in the Camera section; Reset View follows the complete group. Walk Zoom (0.10–5.0×, default 1.0) physically moves the camera at a fixed lens angle, using Orbit's old/new zoom-distance ratio. Walk Field of View changes perspective, adjusting actual camera distance and lens angle together to keep the chosen reference plane's apparent size stable. The reference distance is automatically estimated against model geometry or a live scene plane and retained during lens changes. Zoom, FOV, position and internal reference distance are saved with the camera shot. The camera controls are updated in place without reloading the Properties dialog. In Walk, WASD is sampled independently of the native preview's mouse capture, even when keys are pressed after mouse-down. Movement stops on release or foreground loss. WASD is exclusive to Walk; Orbit uses its original mouse controls and sliders. The top-left Orbit / Walk selector in the Properties preview switches modes with one click, keeps both camera poses and FOV values, and stays synchronized with Navigation Mode. It is an editor-only overlay, never part of the rendered source. No collision/physics; Walk can enter any room. Separate XYZ/yaw/pitch/FOV controls and smooth same-mode saved camera flights; switching projection modes is a cut. Perspective guides remain Orbit-only.
-- Supports diffuse, normal, metallic and roughness texture maps, with perspective-correct interpolation on OBJ geometry and live scene planes.
-- Loads an optional environment map.
-- Provides independent X/Y/Z controls for model position, rotation and scale.
-- Supports mouse-driven model rotation and camera interaction directly in the OBS Properties preview, with a collapsible 70%-sized Light instrument and synchronized controls.
-- Provides camera zoom, height, tilt, field of view and pan controls.
-- Stores three per-instance camera/model views and recalls them with assignable OBS hotkeys using smooth quaternion-based travel.
-- Supports a dynamic list of live OBS scene planes (0–32 per source). Each has independent scene selection, XYZ placement, width/height, uniform Plane Scale (10–800%, default 100%) and yaw/pitch/roll, with shared camera perspective and depth occlusion. Reusing the same scene on multiple planes captures it only once per frame. New planes default to yaw 180°; explicitly saved yaw values remain unchanged. Existing single-plane settings are retained as Plane 1.
-- Supports autorotation on each axis, with adjustable RPM.
-- Uses a white directional light with adjustable direction and intensity.
-- Includes perspective guide lines for the X, Y and Z axes.
-- Supports Continuous Rendering (live 3D) and Static Snapshot (low GPU usage). In Static Snapshot mode, the preview updates while the Properties window is open; when it closes, OBS keeps the last rendered image and 3D rendering pauses until the window is opened again or a setting changes. An active live scene plane keeps the renderer updating so its contents remain live.
-- Saves the current model snapshot as a PNG file.
-- Renders with transparency into OBS.
+- **OBJ/MTL and GLB:** import Wavefront OBJ geometry with MTL materials or self-contained binary glTF 2.0 (.glb) static models with embedded PNG/JPEG textures and node transforms. Use GLB for convenient single-file scene delivery and baked materials.
+- **Live OBS Scene Planes:** insert up to 32 independently configurable live OBS scenes into the 3D model (see below).
+- **Orbit and Walk camera modes:** inspect a model from outside or move freely inside a virtual studio with a true first-person camera. Switch modes directly in the Properties preview.
+- **Camera Flights:** store and recall three camera/model shots with assignable OBS hotkeys. Same-mode flights use smooth interpolation; changing projection modes is a cut. Camera positions, zoom, FOV and other saved settings are synchronized with the Properties controls.
+- Model position, local rotation and scale on X/Y/Z; adjustable camera height, tilt, pan, zoom and field of view; per-axis autorotation.
+- Diffuse, normal, metallic and roughness texture maps, optional environment map, adjustable directional lighting and a collapsible Light instrument.
+- Perspective-correct texture mapping, depth occlusion, transparent OBS output, perspective guides (Orbit only), and PNG snapshots.
+- **Continuous Rendering** for moving models and live scene planes; **Static Snapshot** for lower GPU use when the view is stationary. Active live planes keep rendering so their content stays live.
+- Collapsible Properties sections for easier navigation.
+
+## Live OBS Scene Planes
+
+A Scene Plane is a flat, live surface inside the 3D world that displays the output of another OBS scene. Unlike a conventional 2D overlay, it participates in the 3D camera perspective and depth ordering. Place a keyed webcam behind a virtual desk, add a flipchart, insert a widescreen display, or change the view outside a studio window without modifying the model file.
+
+### Quick start
+
+1. Create a separate OBS scene containing the content you want to display. For a presenter, add a webcam and apply a Chroma Key filter to make the background transparent. For a screen, add a browser, image, presentation or video source.
+2. In your main OBS scene, add a **3D Model** source and load a supported OBJ or GLB file.
+3. Open its Properties and expand **Live OBS Scene Planes**. Set **Number of scene planes** to the desired count (0–32).
+4. Expand **Scene Plane 1**, enable it and choose the separate OBS scene. Set its X/Y/Z position, width, height, yaw, pitch and roll to place it in your virtual set.
+5. The default width and height are 0.8 and 0.45 (16:9). Use **Plane Scale (%)** (10–800%, default 100%) to resize without changing the aspect ratio. Adjust width and height independently when a different aspect ratio is needed. The default yaw is 180°; rotate as needed.
+6. Repeat for additional planes. Set **Camera Flights** Shot 1–3, then assign recall hotkeys in OBS Settings > Hotkeys to move the camera around the set.
+
+For example, four separate planes can display a transparent presenter behind a desk, a vertical whiteboard, a 16:9 presentation screen, and a city background. All follow the same 3D camera. Objects in front of a plane can hide it, while transparent pixels reveal the scene behind it.
+
+A source can use the same OBS scene on several planes; the selected scene is captured once per frame. Disabled planes do not need a capture. Avoid placing the 3D Model source inside a scene that is fed back into itself.
+
+Existing single-plane settings are retained as Plane 1. Scene Planes are additional flat surfaces, not projected material decals.
+
+## GLB support
+
+Version 0.4.10 supports uncompressed, self-contained GLB 2.0 files with static meshes, node transforms, embedded base-color/normal/packed metallic-roughness/emissive textures, unlit materials, opaque and masked alpha, and double-sided materials. Basic blended transparency is approximate.
+
+For models with lighting baked into unlit texture materials, disable **Force Lighting** to preserve their baked appearance. GLB import does not automatically bake or reproduce Unreal Engine's dynamic lighting, reflections, post-processing, or Lumen. Light must be baked into suitable textures before export when required.
+
+Export self-contained, uncompressed GLB with PNG/JPEG images. Animation, skeletal deformation, separate occlusion maps, vertex colors, refraction, GPU instancing, Draco/Meshopt/KTX2 compression and external image buffers are not supported. Secondary texture maps using a different UV set or transform are skipped with a log warning; wrapping is approximate. Parser: [cgltf v1.15](https://github.com/jkuhlmann/cgltf/tree/v1.15), MIT license included in header.
+
+## Camera controls
+
+In **Orbit**, use the original mouse controls and sliders. In **Walk**, click the preview, hold WASD for precise movement (0.20 model units/s; Shift increases to 1.0), left-drag to look, right/middle-drag to strafe or raise/lower, and use the mouse wheel to dolly. WASD and mouse input can be used simultaneously. Shift also restores the faster drag movement. Walk has no collision detection.
+
+Walk Zoom moves the camera at a fixed lens angle, while Field of View changes perspective and camera distance together around an automatically estimated reference point. Separate Orbit and Walk FOV values are retained. The preview's navigation switch and editing overlays are not part of the rendered output.
 
 ## Requirements
 
-- OBS Studio 28.1.2 (Windows x64)
 - Windows 10/11 x64
+- OBS Studio 28.1.2 Windows x64 plugin API (build target). Compatibility with every later OBS version is not guaranteed.
 
 ## Installation
 
-The studio prototype is a test-only branch. Its build artifacts are available under the branch’s GitHub Actions run; no release or tag is produced. For the existing stable version, download either package from the [latest release](https://github.com/Falti-cro/obs-3d-model-source/releases):
+Download the packages from [GitHub Releases](https://github.com/Falti-cro/obs-3d-model-source/releases).
 
-- **OBS-3D-Model-Source-vX.Y.Z.zip** — portable OBS plugin package.
-- **3D-Model-Setup-vX.Y.Z.exe** — Windows installer.
+- **OBS-3D-Model-Source-v0.4.10.zip** — portable plugin package; extract the supplied `obs-plugins` and `data` directories into your OBS installation.
+- **3D-Model-Setup-v0.4.10.zip** — extract and run the Windows installer.
+- **SHA256SUMS.txt** — checksums for the two packages.
 
-This test branch builds version 0.4.10 without modifying the published version. Last Known Good: [v0.3.11](https://github.com/Falti-cro/obs-3d-model-source/commit/223a32bc312a6a58b6fa62b98ac48609ae11dacf), as confirmed by Andy.
+Close OBS before installation and restart it afterward. Add **3D Model** from the Sources menu.
 
-## GLB test scope
+## Build and verification
 
-The statically imported GLB uses the existing renderer and model bounds. Embedded base-color, normal, packed metallic/roughness and emissive maps, unlit materials, opaque/masked alpha, and double-sided materials are supported. Turn off Force Lighting for baked unlit sets. Basic blended alpha uses the existing depth ordering and is approximate. No animation, skeletal deformation, separate occlusion maps, vertex colors, refraction, GPU instancing, compressed Draco/Meshopt/KTX2, or external image buffers. Secondary maps using a different UV set or transform are skipped with a log warning; wrapping is approximate. Export as an uncompressed self-contained GLB with PNG/JPEG. Parser: [cgltf v1.15](https://github.com/jkuhlmann/cgltf/tree/v1.15), MIT license included in header.
+The project uses CMake and the OBS Studio 28.1.2 plugin API. GitHub Actions builds Windows x64 with Visual Studio and packages the installer with Inno Setup.
 
-Close OBS Studio before installing, run the installer, and restart OBS.
-
-## Build
-
-The project uses CMake and the OBS Studio 28.1.2 plugin API. GitHub Actions builds the Windows x64 plugin and packages it with Inno Setup.
-
-For a local Windows x64 build, use Visual Studio 2022 and the same OBS 28.1.2 source/dependency tree expected by `CMakeLists.txt`. From the repository root in PowerShell:
+For a local Windows x64 build, use Visual Studio 2022 and the same OBS 28.1.2 source/dependency tree expected by `CMakeLists.txt`:
 
 ```powershell
 git clone --branch 28.1.2 --recurse-submodules https://github.com/obsproject/obs-studio.git obs-sdk
@@ -58,7 +79,7 @@ cmake --build build-plugin --config Release
 cmake --install build-plugin --config Release --prefix "$PWD/stage"
 ```
 
-The manual scene-plane fixture is in `tests/OBS-SCENE-FIXTURE.md`. The prototype requires a real OBS runtime test; standalone math and static contract tests are not visual verification.
+v0.4.10 passed the Windows build and automated tests in [the original build run](https://github.com/Falti-cro/obs-3d-model-source/actions/runs/52419389971). The manual OBS scene-plane fixture is in [tests/OBS-SCENE-FIXTURE.md](tests/OBS-SCENE-FIXTURE.md). Automated tests do not replace hands-on OBS testing. [v0.3.11 last known good prototype](https://github.com/Falti-cro/obs-3d-model-source/commit/223a32bc312a6a58b6fa62b98ac48609ae11dacf) remains accessible.
 
 ## License
 
