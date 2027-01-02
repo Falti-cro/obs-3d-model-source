@@ -37,7 +37,13 @@ Existing single-plane settings are retained as Plane 1. Scene Planes are additio
 
 Version 0.4.10 supports uncompressed, self-contained GLB 2.0 files with static meshes, node transforms, embedded base-color/normal/packed metallic-roughness/emissive textures, unlit materials, opaque and masked alpha, and double-sided materials. Basic blended transparency is approximate.
 
-For models with lighting baked into unlit texture materials, disable **Force Lighting** to preserve their baked appearance. GLB import does not automatically bake or reproduce Unreal Engine's dynamic lighting, reflections, post-processing, or Lumen. Light must be baked into suitable textures before export when required.
+For models with lighting baked into unlit texture materials, disable **Force Lighting** to preserve their baked appearance.
+
+### Unreal baked lighting (v0.4.11 test build)
+
+The renderer reads Unreal's `EPIC_lightmap_textures` extension directly: per-node atlas assignments, independent lightmap UV coordinates, coordinate scale/bias and the stacked HQ coefficient texture. **Lighting & Environment → Use Unreal Baked Lightmaps** is enabled by default; **Baked Light Intensity** adjusts the baked illumination. The baked diffuse pass replaces the artificial main/ambient illumination for surfaces with valid lightmaps (no double lighting); reflection controls remain available. Disable the checkbox for the original lighting model. Surfaces without a valid map continue to use normal lighting.
+
+In Unreal Engine 4.26, enable static lighting, ensure lightmap UVs and static/stationary lights, run **Build Lighting Only**, and export a self-contained GLB with **Export Lightmaps** enabled and **PNG** textures (alpha is part of the encoded light data). The exporter extension warning is expected. Check the OBS log for the number of loaded lightmap batches and unique atlases. Reference: [Epic GLTFWebViewer](https://github.com/EpicGames/GLTFWebViewer) (MIT; notice in the effect). This is an approximate HQ diffuse decode, not Unreal's full directional basis, dynamic lighting, reflection captures, Lumen, exposure, or post-processing. Scene visual parity is not guaranteed.
 
 Export self-contained, uncompressed GLB with PNG/JPEG images. Animation, skeletal deformation, separate occlusion maps, vertex colors, refraction, GPU instancing, Draco/Meshopt/KTX2 compression and external image buffers are not supported. Secondary texture maps using a different UV set or transform are skipped with a log warning; wrapping is approximate. Parser: [cgltf v1.15](https://github.com/jkuhlmann/cgltf/tree/v1.15), MIT license included in header.
 

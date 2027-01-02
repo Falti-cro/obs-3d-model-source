@@ -9,6 +9,8 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <map>
+#include <cstdlib>
 #include <stdexcept>
 #include <unordered_set>
 
@@ -50,6 +52,82 @@ struct UVTransform {
         return {{ox+c*(u*sx)-s*(v*sy), 1.0f-(oy+s*(u*sx)+c*(v*sy))}};
     }
 };
+// cgltf preserves unknown extension JSON. Reuse its JSON tokenizer, while
+// checking every numeric field and array shape before interpreting the data.
+constexpr const char *epic_lightmap_extension = "EPIC_lightmap_textures";
+const char *find_extension(const cgltf_extension *extensions, size_t count) {
+    for(size_t i=0;i<count;++i)
+        if(extensions[i].name && std::strcmp(extensions[i].name,epic_lightmap_extension)==0)
+            return extensions[i].data;
+    return nullptr;
+}
+class ExtensionJson {
+    const char *json;
+    std::vector<jsmntok_t> tokens;
+public:
+    explicit ExtensionJson(const char *source):json(source?source:"") {
+        jsmn_parser parser; jsmn_init(&parser);
+        const size_t len=std::strlen(json);
+        const int count=jsmn_parse(&parser,json,len,nullptr,0);
+        if(count<=0 || count>1000000) return;
+        tokens.resize(static_cast<size_t>(count));
+        jsmn_init(&parser);
+        if(jsmn_parse(&parser,json,len,tokens.data(),tokens.size())!=count) tokens.clear();
+    }
+    bool type(int i,jsmntype_t t) const {
+        return i>=0 && static_cast<size_t>(i)<tokens.size() && tokens[i].type==t;
+    }
+    int field(int i,const char *name) const {
+        if(!type(i,JSMN_OBJECT)) return -1;
+        const int count=tokens[i].size;
+        ++i;
+        for(int k=0;k<count;++k) {
+            if(!type(i,JSMN_STRING)) return -1;
+            const auto &t=tokens[i];
+            if(static_cast<size_t>(t.end-t.start)==std::strlen(name) &&
+               std::strncmp(json+t.start,name,std::strlen(name))==0) return i+1;
+            i=next(i+1);
+            if(i<0) return -1;
+        }
+        return -1;
+    }
+    int next(int i) const {
+        if(i<0 || static_cast<size_t>(i)>=tokens.size()) return -1;
+        const auto end=tokens[i].end;
+        do { ++i; } while(static_cast<size_t>(i)<tokens.size() && tokens[i].start<end);
+        return i;
+    }
+    int count(int i) const {return type(i,JSMN_ARRAY)?tokens[i].size:0;}
+    bool number(int i,double &value) const {
+        if(!type(i,JSMN_PRIMITIVE)) return false;
+        const auto &t=tokens[i];
+        if(t.end-t.start>127 || t.end<=t.start) return false;
+        const std::string str(json+t.start,static_cast<size_t>(t.end-t.start));
+        char *end=nullptr;
+        value=std::strtod(str.c_str(),&end);
+        return end==str.c_str()+str.size() && end!=str.c_str() && std::isfinite(value);
+    }
+    bool index(int i,int &value) const {
+        double n=0;
+        if(!number(i,n)||n<0||n>std::numeric_limits<int>::max()||std::floor(n)!=n) return false;
+        value=static_cast<int>(n); return true;
+    }
+    bool vec4(int i,std::array<float,4> &v) const {
+        if(count(i)!=4) return false;
+        for(int k=0;k<4;++k) {
+            double n=0;
+            if(!number(i+k+1,n)||std::abs(n)>1000000) return false;
+            v[k]=static_cast<float>(n);
+        }
+        return true;
+    }
+};
+struct EpicLightmap {
+    obj::Lightmap map;
+    int texcoord=0;
+    std::array<float,4> atlas{};
+};
+
 struct ConvertedMaterial { obj::Material material; UVTransform uv; bool textured=false; };
 struct Importer {
     const cgltf_data &data;
@@ -57,6 +135,8 @@ struct Importer {
     std::vector<int> image_indices;
     std::vector<ConvertedMaterial> materials;
     std::unordered_set<std::string> warning_set;
+    std::vector<EpicLightmap> lightmaps;
+    std::map<std::pair<size_t,int>,size_t> lightmap_batches;
     void warn(const std::string &s) {
         if(warning_set.insert(s).second && mesh.warnings.size()<64) mesh.warnings.push_back(s);
     }
@@ -80,6 +160,49 @@ struct Importer {
         mesh.embedded_images.emplace_back(p,p+v->size);
         image_indices[in]=idx;
         return idx;
+    }
+    void read_lightmaps() {
+        const auto *ext=find_extension(data.data_extensions,data.data_extensions_count);
+        if(!ext) return;
+        ExtensionJson j(ext);
+        const int array=j.field(0,"lightmaps");
+        const int count=j.count(array);
+        if(count<=0) {warn("Unreal lightmap extension has no valid lightmaps.");return;}
+        lightmaps.resize(static_cast<size_t>(count));
+        int token=array+1;
+        for(auto &lm:lightmaps) {
+            const int t=j.field(token,"texture");
+            const int tc=j.field(t,"texCoord");
+            int texture=-1;
+            const bool valid=j.index(j.field(t,"index"),texture) &&
+                static_cast<size_t>(texture)<data.textures_count &&
+                (tc<0 || j.index(tc,lm.texcoord)) &&
+                j.vec4(j.field(token,"coordinateScaleBias"),lm.atlas) &&
+                j.vec4(j.field(token,"lightmapScale"),lm.map.scale) &&
+                j.vec4(j.field(token,"lightmapAdd"),lm.map.add) &&
+                lm.atlas[0]>0 && lm.atlas[1]>0 &&
+                lm.atlas[0]+lm.atlas[2]<=1.001f && lm.atlas[1]+lm.atlas[3]<=1.001f &&
+                lm.atlas[2]>=0 && lm.atlas[3]>=0;
+            if(valid) {
+                cgltf_texture_view view{};
+                view.texture=&data.textures[texture];
+                lm.map.image=image(view);
+            }
+            if(lm.map.image<0) warn("Invalid or unavailable Unreal lightmap; affected surfaces use normal lighting.");
+            token=j.next(token);
+        }
+    }
+    int node_lightmap(const cgltf_node &node) {
+        const auto *ext=find_extension(node.extensions,node.extensions_count);
+        if(!ext) return -1;
+        ExtensionJson j(ext);
+        int index=-1;
+        if(!j.index(j.field(0,"lightmap"),index) ||
+            static_cast<size_t>(index)>=lightmaps.size() || lightmaps[index].map.image<0) {
+            warn("A GLB node references an unavailable Unreal lightmap.");
+            return -1;
+        }
+        return index;
     }
     ConvertedMaterial convert(const cgltf_material *g,size_t i) {
         ConvertedMaterial result;
@@ -139,7 +262,7 @@ struct Importer {
             throw std::runtime_error("GLB contains non-finite vertex attributes.");
         return values;
     }
-    void primitive(const cgltf_primitive &p,const float *matrix) {
+    void primitive(const cgltf_primitive &p,const float *matrix,int lightmap) {
         if(p.type!=cgltf_primitive_type_triangles && p.type!=cgltf_primitive_type_triangle_strip && p.type!=cgltf_primitive_type_triangle_fan) {
             warn("Skipped non-triangle GLB primitive."); return;
         }
@@ -156,6 +279,18 @@ struct Importer {
         const auto *uv=cgltf_find_accessor(&p,cgltf_attribute_type_texcoord,mat.uv.index);
         const auto uvs=uv?unpack(uv,2,n):std::vector<float>{};
         if(mat.textured&&!uv)warn("A textured GLB primitive has no requested UV attribute.");
+        std::vector<float> lm_uvs;
+        if(lightmap>=0) {
+            const auto *lm_uv=cgltf_find_accessor(&p,cgltf_attribute_type_texcoord,lightmaps[lightmap].texcoord);
+            if(lm_uv) lm_uvs=unpack(lm_uv,2,n);
+            else {
+                warn("Unreal lightmap UV attribute is missing; using normal lighting for this primitive.");
+                lightmap=-1;
+            }
+        }
+        // Unlit materials (such as photographic sky panoramas) are not lightmapped.
+        if(mat.material.illumination_model==0) lightmap=-1;
+
         if(p.targets_count)warn("Morph targets are ignored (static base mesh).");
         if(cgltf_find_accessor(&p,cgltf_attribute_type_color,0))warn("Vertex colors are not separately applied in this first GLB build.");
         const V3 c0{{matrix[0],matrix[1],matrix[2]}},c1{{matrix[4],matrix[5],matrix[6]}},c2{{matrix[8],matrix[9],matrix[10]}};
@@ -173,10 +308,28 @@ struct Importer {
                 v.normal=normalized(a);
             }
             if(!uvs.empty())v.uv=mat.uv.apply(uvs[2*k],uvs[2*k+1]);
+            if(lightmap>=0) {
+                const auto &a=lightmaps[lightmap].atlas;
+                v.lightmap_uv={{lm_uvs[2*k]*a[0]+a[2],(lm_uvs[2*k+1]*a[1]+a[3])*0.5f}};
+                if(!std::isfinite(v.lightmap_uv[0])||!std::isfinite(v.lightmap_uv[1]))
+                    throw std::runtime_error("Invalid Unreal lightmap UV transform.");
+            }
             if(!std::isfinite(v.uv[0])||!std::isfinite(v.uv[1]))throw std::runtime_error("Invalid GLB UV transform.");
             return v;
         };
-        auto &submesh=mesh.submeshes[mi];
+        size_t batch=mi;
+        if(lightmap>=0) {
+            const auto key=std::make_pair(mi,lightmap);
+            const auto inserted=lightmap_batches.emplace(key,mesh.submeshes.size());
+            batch=inserted.first->second;
+            if(inserted.second) {
+                obj::Submesh sub;
+                sub.material_name=mat.material.name;
+                sub.lightmap=lightmaps[lightmap].map;
+                mesh.submeshes.push_back(std::move(sub));
+            }
+        }
+        auto &submesh=mesh.submeshes[batch];
         const size_t count=p.indices?p.indices->count:n;
         if(count>max_vertices || (p.indices && (p.indices->is_sparse||!p.indices->buffer_view)))
             throw std::runtime_error("Unsupported or oversized GLB index buffer.");
@@ -205,6 +358,7 @@ struct Importer {
     }
     void run() {
         image_indices.assign(data.images_count,-1);
+        read_lightmaps();
         materials.reserve(data.materials_count+1);
         for(size_t i=0;i<data.materials_count;++i)materials.push_back(convert(&data.materials[i],i));
         materials.push_back(convert(nullptr,data.materials_count));
@@ -226,7 +380,8 @@ struct Importer {
             if(node->skin)warn("Skinning is ignored (static bind-pose geometry).");
             if(node->has_mesh_gpu_instancing)throw std::runtime_error("GLB GPU instancing requires a flattened export.");
             float matrix[16];cgltf_node_transform_world(node,matrix);
-            for(size_t i=0;i<node->mesh->primitives_count;++i)primitive(node->mesh->primitives[i],matrix);
+            const int lm=node_lightmap(*node);
+            for(size_t i=0;i<node->mesh->primitives_count;++i)primitive(node->mesh->primitives[i],matrix,lm);
         }
         if(data.animations_count)warn("GLB animations are ignored; static geometry only.");
         mesh.submeshes.erase(std::remove_if(mesh.submeshes.begin(),mesh.submeshes.end(),[](const auto &s){return s.vertices.empty();}),mesh.submeshes.end());
@@ -265,7 +420,7 @@ bool load(const std::string &path,obj::Mesh &mesh,std::string &error) {
             throw std::runtime_error("Invalid GLB 2.0 file (code "+status(result)+").");
         for(size_t i=0;i<data->extensions_required_count;++i) {
             const std::string e=data->extensions_required[i];
-            if(e!="KHR_materials_unlit"&&e!="KHR_texture_transform"&&e!="KHR_mesh_quantization"&&e!="KHR_materials_emissive_strength")
+            if(e!="KHR_materials_unlit"&&e!="KHR_texture_transform"&&e!="KHR_mesh_quantization"&&e!="KHR_materials_emissive_strength"&&e!=epic_lightmap_extension)
                 throw std::runtime_error("Unsupported required GLB extension: "+e+". Export without compression or unsupported features.");
         }
         for(size_t i=0;i<data->buffers_count;++i)
@@ -277,7 +432,7 @@ bool load(const std::string &path,obj::Mesh &mesh,std::string &error) {
         for(size_t i=0;i<data->accessors_count;++i)if(!data->accessors[i].count||data->accessors[i].count>max_vertices)throw std::runtime_error("Invalid or oversized GLB accessor.");
         const auto vr=cgltf_validate(data.get());
         if(vr!=cgltf_result_success)throw std::runtime_error("GLB validation failed (code "+status(vr)+").");
-        Importer importer{*data,mesh,{},{},{}};importer.run();
+        Importer importer{*data,mesh,{},{},{},{},{}};importer.run();
         return true;
     } catch(const std::exception &e) {mesh={};error=e.what();return false;}
 }

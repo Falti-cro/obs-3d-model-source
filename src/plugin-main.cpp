@@ -276,6 +276,11 @@ struct ModelSource {
     gs_eparam_t *param_specular_color = nullptr;
     gs_eparam_t *param_emissive_color = nullptr;
     gs_eparam_t *param_emissive_tex = nullptr;
+    gs_eparam_t *param_lightmap_tex = nullptr;
+    gs_eparam_t *param_use_lightmap = nullptr;
+    gs_eparam_t *param_lightmap_scale = nullptr;
+    gs_eparam_t *param_lightmap_add = nullptr;
+    gs_eparam_t *param_lightmap_intensity = nullptr;
     gs_eparam_t *param_use_emissive_map = nullptr;
     gs_eparam_t *param_gltf_alpha_mode = nullptr;
     gs_eparam_t *param_alpha_cutoff = nullptr;
@@ -316,9 +321,13 @@ struct ModelSource {
         gs_texture_t *metallic_texture = nullptr;
         gs_texture_t *roughness_texture = nullptr;
         gs_texture_t *emissive_texture = nullptr;
+        gs_texture_t *lightmap_texture = nullptr;
+        obj::Lightmap lightmap;
         uint32_t vertex_count = 0;
     };
     std::vector<RenderMaterial> render_materials;
+    // GLB draw batches can share materials and atlases; own each uploaded GPU image once.
+    std::vector<gs_texture_t *> glb_owned_textures;
     struct GuideEdge { std::array<float, 3> a{}, b{}; };
     std::vector<GuideEdge> guide_edges[3];
     bool guide_axis_enabled[3] = {false, false, false};
@@ -392,6 +401,8 @@ struct ModelSource {
     float ambient_intensity = 0.9f;
     float specular_intensity = 2.0f;
     std::atomic<bool> force_lighting{true};
+    std::atomic<bool> use_unreal_lightmaps{true};
+    std::atomic<float> unreal_lightmap_intensity{1.0f};
     bool render_attempt_logged = false;
     bool render_success_logged = false;
     bool render_blocked_logged = false;
@@ -2344,18 +2355,27 @@ void autorotate_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed
 
 }
 
+void release_render_materials(ModelSource *data)
+{
+    for (auto &material : data->render_materials) {
+        if (material.vertex_buffer) gs_vertexbuffer_destroy(material.vertex_buffer);
+        if (material.material.gltf_alpha_mode==0) {
+            if (material.texture) gs_texture_destroy(material.texture);
+            if (material.normal_texture) gs_texture_destroy(material.normal_texture);
+            if (material.metallic_texture) gs_texture_destroy(material.metallic_texture);
+            if (material.roughness_texture) gs_texture_destroy(material.roughness_texture);
+            if (material.emissive_texture) gs_texture_destroy(material.emissive_texture);
+        }
+    }
+    data->render_materials.clear();
+    for(auto *t:data->glb_owned_textures) gs_texture_destroy(t);
+    data->glb_owned_textures.clear();
+}
+
 void release_gpu(ModelSource *data)
 {
     if (!data) return;
-    for (auto &material : data->render_materials) {
-        if (material.vertex_buffer) gs_vertexbuffer_destroy(material.vertex_buffer);
-        if (material.texture) gs_texture_destroy(material.texture);
-        if (material.normal_texture) gs_texture_destroy(material.normal_texture);
-        if (material.metallic_texture) gs_texture_destroy(material.metallic_texture);
-        if (material.roughness_texture) gs_texture_destroy(material.roughness_texture);
-        if (material.emissive_texture) gs_texture_destroy(material.emissive_texture);
-    }
-    data->render_materials.clear();
+    release_render_materials(data);
     if (data->fallback_texture) { gs_texture_destroy(data->fallback_texture); data->fallback_texture = nullptr; }
     if (data->environment_texture) { gs_texture_destroy(data->environment_texture); data->environment_texture = nullptr; }
     if (data->target) {
@@ -2383,7 +2403,7 @@ void release_gpu(ModelSource *data)
 // Decode GLB image buffers directly, no temporary files. Metallic/roughness
 // use blue/green channels in glTF; split them into the existing scalar maps.
 gs_texture_t *upload_glb_image(const obj::Mesh &mesh, int index, int scalar_channel=-1,
-                               float factor=1.0f, bool normal=false)
+                               float factor=1.0f, bool normal=false, bool require_alpha=false)
 {
     if(index<0||static_cast<size_t>(index)>=mesh.embedded_images.size()) return nullptr;
     const auto &bytes=mesh.embedded_images[static_cast<size_t>(index)];
@@ -2400,7 +2420,12 @@ gs_texture_t *upload_glb_image(const obj::Mesh &mesh, int index, int scalar_chan
         blog(LOG_WARNING,"[3D Model] Embedded GLB image %d exceeds supported dimensions or is invalid",index);
         return nullptr;
     }
-    QImage image=reader.read().convertToFormat(QImage::Format_RGBA8888);
+    QImage decoded=reader.read();
+    if(require_alpha && !decoded.hasAlphaChannel()) {
+        blog(LOG_WARNING,"[3D Model] Unreal lightmap image %d has no alpha channel; use PNG export",index);
+        return nullptr;
+    }
+    QImage image=decoded.convertToFormat(QImage::Format_RGBA8888);
     if(image.isNull()) {
         blog(LOG_WARNING,"[3D Model] Embedded GLB image %d could not be decoded",index);
         return nullptr;
@@ -2454,10 +2479,32 @@ bool upload_mesh(ModelSource *data)
         return fallback;
     };
 
+    // Cache per original material channel and per atlas. Splitting a material
+    // into many lightmapped objects must not duplicate its textures in VRAM.
+    std::unordered_map<std::string,gs_texture_t *> material_cache;
+    std::unordered_map<int,gs_texture_t *> atlas_cache;
+    auto cached_material=[&](const std::string &key,auto upload) {
+        auto [it,inserted]=material_cache.emplace(key,nullptr);
+        if(inserted) {
+            it->second=upload();
+            if(it->second) data->glb_owned_textures.push_back(it->second);
+        }
+        return it->second;
+    };
+    auto cached_atlas=[&](int image) {
+        if(image<0) return static_cast<gs_texture_t *>(nullptr);
+        auto [it,inserted]=atlas_cache.emplace(image,nullptr);
+        if(inserted) {
+            it->second=upload_glb_image(data->mesh,image,-1,1.0f,false,true);
+            if(it->second) data->glb_owned_textures.push_back(it->second);
+        }
+        return it->second;
+    };
     for (const auto &submesh : data->mesh.submeshes) {
         if (submesh.vertices.empty()) continue;
         ModelSource::RenderMaterial item;
         item.material = find_material(submesh.material_name);
+        item.lightmap = submesh.lightmap;
         item.vertex_count = static_cast<uint32_t>(submesh.vertices.size());
 
         
@@ -2468,30 +2515,26 @@ bool upload_mesh(ModelSource *data)
         vb->num = count;
         vb->points = static_cast<vec3 *>(bzalloc(sizeof(vec3) * count));
         vb->normals = static_cast<vec3 *>(bzalloc(sizeof(vec3) * count));
-        vb->num_tex = 1;
-        vb->tvarray = static_cast<gs_tvertarray *>(bzalloc(sizeof(gs_tvertarray)));
+        vb->num_tex = 2;
+        vb->tvarray = static_cast<gs_tvertarray *>(bzalloc(sizeof(gs_tvertarray)*2));
         vb->tvarray[0].width = 2;
         vb->tvarray[0].array = bzalloc(sizeof(vec2) * count);
         auto *uv = static_cast<vec2 *>(vb->tvarray[0].array);
+        vb->tvarray[1].width = 2;
+        vb->tvarray[1].array = bzalloc(sizeof(vec2) * count);
+        auto *lightmap_uv = static_cast<vec2 *>(vb->tvarray[1].array);
         for (size_t i = 0; i < count; ++i) {
             const auto &v = submesh.vertices[i];
             vec3_set(&vb->points[i], v.position[0], v.position[1], v.position[2]);
             vec3_set(&vb->normals[i], v.normal[0], v.normal[1], v.normal[2]);
             vec2_set(&uv[i], v.uv[0], v.uv[1]);
+            vec2_set(&lightmap_uv[i], v.lightmap_uv[0], v.lightmap_uv[1]);
         }
         item.vertex_buffer = gs_vertexbuffer_create(vb, GS_DUP_BUFFER);
         gs_vbdata_destroy(vb);
         if (!item.vertex_buffer) {
             
-            for (auto &created : data->render_materials) {
-                if (created.vertex_buffer) gs_vertexbuffer_destroy(created.vertex_buffer);
-                if (created.texture) gs_texture_destroy(created.texture);
-                if (created.normal_texture) gs_texture_destroy(created.normal_texture);
-                if (created.metallic_texture) gs_texture_destroy(created.metallic_texture);
-                if (created.roughness_texture) gs_texture_destroy(created.roughness_texture);
-                if (created.emissive_texture) gs_texture_destroy(created.emissive_texture);
-            }
-            data->render_materials.clear();
+            release_render_materials(data);
             gs_texture_destroy(data->fallback_texture);
             data->fallback_texture = nullptr;
             return false;
@@ -2526,11 +2569,13 @@ bool upload_mesh(ModelSource *data)
         item.metallic_texture = load_scalar_map(item.material.metallic_map, "Metallic");
         item.roughness_texture = load_scalar_map(item.material.roughness_map, "Roughness");
         if(item.material.gltf_alpha_mode!=0) {
-            item.texture=upload_glb_image(data->mesh,item.material.base_image);
-            item.normal_texture=upload_glb_image(data->mesh,item.material.normal_image,-1,item.material.normal_scale,true);
-            item.metallic_texture=upload_glb_image(data->mesh,item.material.metallic_roughness_image,2,item.material.metallic);
-            item.roughness_texture=upload_glb_image(data->mesh,item.material.metallic_roughness_image,1,item.material.roughness);
-            item.emissive_texture=upload_glb_image(data->mesh,item.material.emissive_image);
+            const auto &key=item.material.name;
+            item.texture=cached_material(key+"/base",[&]{return upload_glb_image(data->mesh,item.material.base_image);});
+            item.normal_texture=cached_material(key+"/normal",[&]{return upload_glb_image(data->mesh,item.material.normal_image,-1,item.material.normal_scale,true);});
+            item.metallic_texture=cached_material(key+"/metallic",[&]{return upload_glb_image(data->mesh,item.material.metallic_roughness_image,2,item.material.metallic);});
+            item.roughness_texture=cached_material(key+"/roughness",[&]{return upload_glb_image(data->mesh,item.material.metallic_roughness_image,1,item.material.roughness);});
+            item.emissive_texture=cached_material(key+"/emissive",[&]{return upload_glb_image(data->mesh,item.material.emissive_image);});
+            item.lightmap_texture=cached_atlas(item.lightmap.image);
         }
 
         
@@ -2538,6 +2583,12 @@ bool upload_mesh(ModelSource *data)
     }
     data->vertex_count = 0;
     for (const auto &m : data->render_materials) data->vertex_count += m.vertex_count;
+    if(!atlas_cache.empty()) {
+        size_t batches=0,atlases=0;
+        for(const auto &m:data->render_materials) if(m.lightmap_texture) ++batches;
+        for(const auto &entry:atlas_cache) if(entry.second) ++atlases;
+        blog(LOG_INFO,"[3D Model] Unreal baked lighting: %zu draw batches, %zu unique atlases uploaded",batches,atlases);
+    }
 
     
     return !data->render_materials.empty();
@@ -3027,15 +3078,7 @@ bool reload_model_gpu(ModelSource *data)
     if (!data)
         return false;
 
-    for (auto &material : data->render_materials) {
-        if (material.vertex_buffer) gs_vertexbuffer_destroy(material.vertex_buffer);
-        if (material.texture) gs_texture_destroy(material.texture);
-        if (material.normal_texture) gs_texture_destroy(material.normal_texture);
-        if (material.metallic_texture) gs_texture_destroy(material.metallic_texture);
-        if (material.roughness_texture) gs_texture_destroy(material.roughness_texture);
-        if (material.emissive_texture) gs_texture_destroy(material.emissive_texture);
-    }
-    data->render_materials.clear();
+    release_render_materials(data);
     if (data->fallback_texture) {
         gs_texture_destroy(data->fallback_texture);
         data->fallback_texture = nullptr;
@@ -3345,6 +3388,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
     data->ambient_intensity = static_cast<float>(obs_data_get_double(settings, "ambient_intensity"));
     data->specular_intensity = static_cast<float>(obs_data_get_double(settings, "specular_intensity"));
     data->force_lighting.store(obs_data_get_bool(settings, "force_lighting"));
+    data->use_unreal_lightmaps.store(obs_data_get_bool(settings,"use_unreal_lightmaps"));
+    data->unreal_lightmap_intensity.store(static_cast<float>(std::clamp(obs_data_get_double(settings,"unreal_lightmap_intensity"),0.0,10.0)));
     data->guide_axis_enabled[0] = obs_data_get_bool(settings, "guide_axis_x");
     data->guide_axis_enabled[1] = obs_data_get_bool(settings, "guide_axis_y");
     data->guide_axis_enabled[2] = obs_data_get_bool(settings, "guide_axis_z");
@@ -3497,6 +3542,11 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_specular_color = gs_effect_get_param_by_name(data->effect, "specular_color");
         data->param_emissive_color = gs_effect_get_param_by_name(data->effect, "emissive_color");
         data->param_emissive_tex = gs_effect_get_param_by_name(data->effect, "emissive_tex");
+        data->param_lightmap_tex = gs_effect_get_param_by_name(data->effect,"lightmap_tex");
+        data->param_use_lightmap = gs_effect_get_param_by_name(data->effect,"use_lightmap");
+        data->param_lightmap_scale = gs_effect_get_param_by_name(data->effect,"lightmap_scale");
+        data->param_lightmap_add = gs_effect_get_param_by_name(data->effect,"lightmap_add");
+        data->param_lightmap_intensity = gs_effect_get_param_by_name(data->effect,"lightmap_intensity");
         data->param_use_emissive_map = gs_effect_get_param_by_name(data->effect, "use_emissive_map");
         data->param_gltf_alpha_mode = gs_effect_get_param_by_name(data->effect, "gltf_alpha_mode");
         data->param_alpha_cutoff = gs_effect_get_param_by_name(data->effect, "alpha_cutoff");
@@ -3544,6 +3594,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_studio_reflection_intensity || !data->param_use_environment ||
             !data->param_diffuse_tex || !data->param_normal_tex || !data->param_use_normal_map || !data->param_ambient_color || !data->param_specular_color ||
             !data->param_emissive_color || !data->param_emissive_tex || !data->param_use_emissive_map ||
+            !data->param_lightmap_tex || !data->param_use_lightmap || !data->param_lightmap_scale ||
+            !data->param_lightmap_add || !data->param_lightmap_intensity ||
             !data->param_gltf_alpha_mode || !data->param_alpha_cutoff || !data->param_shininess || !data->param_optical_density ||
             !data->param_illumination_model || !data->param_force_lighting || !data->param_has_ambient || !data->param_has_specular ||
             !data->param_has_emissive || !data->param_has_shininess || !data->param_has_optical_density ||
@@ -3862,6 +3914,12 @@ void source_update(void *opaque, obs_data_t *settings)
     data->light_intensity = static_cast<float>(obs_data_get_double(settings, "light_intensity"));
     data->ambient_intensity = static_cast<float>(obs_data_get_double(settings, "ambient_intensity"));
     data->specular_intensity = static_cast<float>(obs_data_get_double(settings, "specular_intensity"));
+    const bool next_lightmaps=obs_data_get_bool(settings,"use_unreal_lightmaps");
+    const float next_lm_intensity=static_cast<float>(std::clamp(obs_data_get_double(settings,"unreal_lightmap_intensity"),0.0,10.0));
+    if(data->use_unreal_lightmaps.exchange(next_lightmaps)!=next_lightmaps)
+        data->snapshot_valid.store(false);
+    if(data->unreal_lightmap_intensity.exchange(next_lm_intensity)!=next_lm_intensity)
+        data->snapshot_valid.store(false);
     const bool next_force_lighting = obs_data_get_bool(settings, "force_lighting");
     if (data->force_lighting.exchange(next_force_lighting) != next_force_lighting)
         data->snapshot_valid.store(false);
@@ -4366,6 +4424,8 @@ void source_render(void *opaque, gs_effect_t *)
     }
 
     const bool frame_force_lighting = data->force_lighting.load(std::memory_order_relaxed);
+    const bool frame_lightmaps=data->use_unreal_lightmaps.load(std::memory_order_relaxed);
+    const float frame_lightmap_intensity=data->unreal_lightmap_intensity.load(std::memory_order_relaxed);
     bool model_pass = false;
     for (const auto &material : data->render_materials) {
         // OBS clears effect parameter values at technique end; rebind the
@@ -4383,6 +4443,14 @@ void source_render(void *opaque, gs_effect_t *)
         gs_effect_set_vec4(data->param_emissive_color, &emissive_color);
         gs_effect_set_texture(data->param_emissive_tex, material.emissive_texture ? material.emissive_texture : data->fallback_texture);
         gs_effect_set_float(data->param_use_emissive_map, material.emissive_texture ? 1.0f : 0.0f);
+        gs_effect_set_texture(data->param_lightmap_tex,material.lightmap_texture?material.lightmap_texture:data->fallback_texture);
+        gs_effect_set_float(data->param_use_lightmap,frame_lightmaps&&material.lightmap_texture?1.0f:0.0f);
+        gs_effect_set_float(data->param_lightmap_intensity,frame_lightmap_intensity);
+        vec4 lm_scale,lm_add;
+        vec4_set(&lm_scale,material.lightmap.scale[0],material.lightmap.scale[1],material.lightmap.scale[2],material.lightmap.scale[3]);
+        vec4_set(&lm_add,material.lightmap.add[0],material.lightmap.add[1],material.lightmap.add[2],material.lightmap.add[3]);
+        gs_effect_set_vec4(data->param_lightmap_scale,&lm_scale);
+        gs_effect_set_vec4(data->param_lightmap_add,&lm_add);
         gs_effect_set_float(data->param_gltf_alpha_mode, static_cast<float>(material.material.gltf_alpha_mode));
         gs_effect_set_float(data->param_alpha_cutoff, material.material.alpha_cutoff);
         gs_set_cull_mode(material.material.double_sided ? GS_NEITHER : GS_BACK);
@@ -4869,6 +4937,9 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_t *lighting = obs_properties_create();
     obs_properties_add_path(lighting, "environment_path", "Environment Map", OBS_PATH_FILE,
                             "Image files (*.png *.jpg *.jpeg *.bmp);;All files (*.*)", nullptr);
+    auto *baked=obs_properties_add_bool(lighting,"use_unreal_lightmaps","Use Unreal Baked Lightmaps");
+    obs_property_set_long_description(baked,"Use embedded EPIC_lightmap_textures for baked diffuse illumination. Disable to use the normal OBS lights instead. Reflections remain adjustable. Requires Unreal Build Lighting and GLB Export Lightmaps.");
+    obs_properties_add_float_slider(lighting,"unreal_lightmap_intensity","Baked Light Intensity",0.0,10.0,0.01);
     obs_properties_add_bool(lighting, "force_lighting", "Override MTL Illumination (Force Lighting)");
     obs_properties_add_float_slider(lighting, "light_intensity", "Main Light Intensity", 0.0, 10.0, 0.01);
     obs_properties_add_float_slider(lighting, "light_azimuth", "Azimuth (°)", -180.0, 180.0, 0.1);
@@ -4980,6 +5051,8 @@ void source_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "ambient_intensity", 0.9);
     obs_data_set_default_double(settings, "specular_intensity", 2.0);
     obs_data_set_default_bool(settings, "force_lighting", true);
+    obs_data_set_default_bool(settings,"use_unreal_lightmaps",true);
+    obs_data_set_default_double(settings,"unreal_lightmap_intensity",1.0);
     obs_data_set_default_bool(settings, "guide_axis_x", false);
     obs_data_set_default_bool(settings, "guide_axis_y", false);
     obs_data_set_default_bool(settings, "guide_axis_z", false);

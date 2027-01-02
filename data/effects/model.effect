@@ -1,3 +1,26 @@
+// Unreal HQ lightmap decode adapted from EpicGames/GLTFWebViewer.
+// The MIT License (MIT)
+//
+// Copyright (c) 2021 Epic Games Inc.
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 uniform float4x4 ViewProj;
 uniform texture2d target_tex;
 uniform float edge_softening_pixels;
@@ -37,6 +60,11 @@ uniform float studio_reflection_intensity;
 uniform float use_environment;
 uniform texture2d diffuse_tex;
 uniform texture2d emissive_tex;
+uniform texture2d lightmap_tex;
+uniform float use_lightmap;
+uniform float4 lightmap_scale;
+uniform float4 lightmap_add;
+uniform float lightmap_intensity;
 uniform float use_emissive_map;
 uniform float gltf_alpha_mode;
 uniform float alpha_cutoff;
@@ -97,12 +125,14 @@ struct VertexInput {
     float4 pos : POSITION;
     float2 uv : TEXCOORD0;
     float3 normal : NORMAL;
+    float2 lightmap_uv : TEXCOORD1;
 };
 struct ModelOutput {
     float4 pos : POSITION;
     float3 uv_projective : TEXCOORD0;
     float3 normal : NORMAL;
     float3 view_pos : TEXCOORD1;
+    float3 lightmap_projective : TEXCOORD2;
 };
 struct ScreenInput {
     float4 pos : POSITION;
@@ -170,6 +200,7 @@ ModelOutput VSModel(VertexInput v) {
         // The real clip-space W performs perspective interpolation in hardware.
         // Keep the existing pixel shader's UV ratio valid by supplying q=1.
         o.uv_projective=float3(v.uv.x,1.0-v.uv.y,1.0);
+        o.lightmap_projective=float3(v.lightmap_uv,1.0);
         float3 wn=v.normal/max(float3(scale_x,scale_y,scale_z),float3(0.0001,0.0001,0.0001));
         o.normal=WalkRotate(RotateByQuaternion(wn,model_orientation));
         return o;
@@ -211,6 +242,7 @@ ModelOutput VSModel(VertexInput v) {
 
     o.pos = mul(float4(p, 1.0), ViewProj);
     o.uv_projective = float3(v.uv.x * perspective, (1.0 - v.uv.y) * perspective, perspective);
+    o.lightmap_projective=float3(v.lightmap_uv * perspective,perspective);
 
     // Rotate normals as well, so lighting follows the transformed model.
     // Correct inverse-transpose handling for non-uniform object scale.
@@ -340,6 +372,19 @@ float3 SampleStudioEnvironment(float3 reflectionDirection, float roughnessValue)
     return radiance;
 }
 
+// Epic UE4 HQ lightmaps contain two vertically stacked coefficient fields.
+// Reference: EpicGames/GLTFWebViewer, NodeLightmap.ts (MIT, see third-party notice).
+float3 UnrealBakedIrradiance(float2 uv)
+{
+    float4 coeff=lightmap_tex.Sample(textureSampler,uv);
+    float residual=lightmap_tex.Sample(textureSampler,uv+float2(0.0,0.5)).a;
+    float logL=(coeff.a+(residual-0.5)/255.0)*lightmap_scale.a+lightmap_add.a;
+    float3 chroma=coeff.rgb*coeff.rgb*lightmap_scale.rgb+lightmap_add.rgb;
+    // Same approximate directionality as Epic's example viewer; UE4's full
+    // directional lightmap basis and post-processing are not reproduced here.
+    return max(0.0,exp2(clamp(logL,-32.0,32.0))-0.01858136)*max(chroma,0.0)*0.6;
+}
+
 float4 PSModel(ModelOutput v) : TARGET {
     float2 uv = v.uv_projective.xy / v.uv_projective.z;
     float4 base_color = diffuse_color;
@@ -449,6 +494,14 @@ float4 PSModel(ModelOutput v) : TARGET {
     // illum 0 is unlit; illum 1 is diffuse-only. Models 2-10 use the
     // common specular PBR approximation; advanced refraction modes are not
     // physically simulated by this real-time renderer.
+    if(use_lightmap>0.5) {
+        float2 lmUV=v.lightmap_projective.xy/v.lightmap_projective.z;
+        float3 irradiance=UnrealBakedIrradiance(lmUV)*max(lightmap_intensity,0.0);
+        // Existing OBS model buffer is display-referred; approximate decoding
+        // diffuse RGB to linear, apply baked illumination, then return to display.
+        float3 baked=pow(max(base_color.rgb,0.0),2.2)*irradiance;
+        return float4(pow(max(baked,0.0),1.0/2.2)+environment+emission,out_alpha);
+    }
     return float4(ambient + direct + environment + emission, out_alpha);
 }
 // Lightweight FXAA-style edge smoothing. This is a single additional

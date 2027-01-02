@@ -37,6 +37,27 @@ static void glb_fixture(const std::filesystem::path &path) {
     u32(bytes,static_cast<uint32_t>(bin.size()));u32(bytes,0x004e4942);bytes.insert(bytes.end(),bin.begin(),bin.end());
     std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
 }
+
+// Distinct node-level decode parameters on one shared material and atlas.
+// A third instance has no lightmap and a fourth references a missing UV set.
+static void epic_fixture(const std::filesystem::path &path) {
+    std::vector<unsigned char> bin;
+    const float positions[9]={0,0,0,1,0,0,0,1,0};
+    const float uv0[6]={0,0,1,0,0,1};
+    const float uv1[6]={0.2f,0.4f,0.8f,0.4f,0.2f,0.8f};
+    raw(bin,positions);raw(bin,uv0);raw(bin,uv1);
+    // The CPU loader only checks embedded bytes. GPU decode is exercised
+    // separately with the official PNG atlases in the real Epic fixture.
+    bin.insert(bin.end(),{137,80,78,71});
+    std::string json=R"({"asset":{"version":"2.0"},"extensionsUsed":["EPIC_lightmap_textures"],"extensionsRequired":["EPIC_lightmap_textures"],"extensions":{"EPIC_lightmap_textures":{"lightmaps":[{"texture":{"index":0,"texCoord":1},"lightmapScale":[1,2,3,4],"lightmapAdd":[0,0,0,-1],"coordinateScaleBias":[0.5,0.5,0.1,0.2]},{"texture":{"index":0,"texCoord":1},"lightmapScale":[2,3,4,5],"lightmapAdd":[0,0,0,-2],"coordinateScaleBias":[0.25,0.5,0.6,0.3]},{"texture":{"index":0,"texCoord":2},"lightmapScale":[1,1,1,1],"lightmapAdd":[0,0,0,0],"coordinateScaleBias":[1,1,0,0]}]}},"scene":0,"scenes":[{"nodes":[0,1,2,3]}],"nodes":[{"mesh":0,"extensions":{"EPIC_lightmap_textures":{"lightmap":0}}},{"mesh":0,"translation":[2,0,0],"extensions":{"EPIC_lightmap_textures":{"lightmap":1}}},{"mesh":0,"translation":[4,0,0]},{"mesh":0,"translation":[6,0,0],"extensions":{"EPIC_lightmap_textures":{"lightmap":2}}}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2},"material":0}]}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}}}],"textures":[{"source":0}],"images":[{"bufferView":3,"mimeType":"image/png"}],"buffers":[{"byteLength":88}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":24},{"buffer":0,"byteOffset":84,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}]})";
+    while(json.size()%4)json.push_back(' ');
+    std::vector<unsigned char> bytes;
+    u32(bytes,0x46546c67);u32(bytes,2);u32(bytes,static_cast<uint32_t>(28+json.size()+bin.size()));
+    u32(bytes,static_cast<uint32_t>(json.size()));u32(bytes,0x4e4f534a);bytes.insert(bytes.end(),json.begin(),json.end());
+    u32(bytes,static_cast<uint32_t>(bin.size()));u32(bytes,0x004e4942);bytes.insert(bytes.end(),bin.begin(),bin.end());
+    std::ofstream out(path,std::ios::binary);out.write(reinterpret_cast<const char*>(bytes.data()),static_cast<std::streamsize>(bytes.size()));
+}
+
 int main() {
     namespace fs=std::filesystem;
     const fs::path file=fs::current_path()/"glb-loader-fixture.glb";
@@ -57,6 +78,29 @@ int main() {
         const auto &a=m.vertices[i].position,&b=m.vertices[i+1].position,&c=m.vertices[i+2].position;
         check((b[0]-a[0])*(c[1]-a[1])-(b[1]-a[1])*(c[0]-a[0])>0,"GLB mirror winding");
     }
+    fs::remove(file);
+    epic_fixture(file);
+    check(glb::load(file.u8string(),m,err),err.c_str());
+    check(m.vertices.size()==12&&m.submeshes.size()==3,"Unreal lightmap batches and missing UV fallback");
+    check(m.embedded_images.size()==1,"Unreal atlas image deduplication");
+    int baked=0,unbaked=0;
+    for(const auto &sub:m.submeshes) {
+        if(sub.lightmap.image<0) {
+            check(sub.vertices.size()==6,"Unlightmapped instances preserve material batch");
+            ++unbaked;continue;
+        }
+        check(sub.vertices.size()==3&&sub.lightmap.image==0,"One draw per node-level lightmap");
+        check(near(sub.vertices[0].uv[0],0)&&near(sub.vertices[0].uv[1],1),"Base map UV unchanged");
+        const auto first=sub.vertices[0].lightmap_uv;
+        if(near(sub.lightmap.scale[3],4)) {
+            check(near(first[0],.2f)&&near(first[1],.2f)&&near(sub.lightmap.add[3],-1),"First atlas scale/bias & decode");
+        } else {
+            check(near(sub.lightmap.scale[3],5)&&near(first[0],.65f)&&near(first[1],.25f)&&near(sub.lightmap.add[3],-2),"Second atlas scale/bias & decode");
+        }
+        ++baked;
+    }
+    check(baked==2&&unbaked==1,"Unreal mixed static/dynamic geometry");
+    check(std::any_of(m.warnings.begin(),m.warnings.end(),[](const auto &w){return w.find("lightmap UV attribute is missing")!=std::string::npos;}),"Missing lightmap UV warning");
     fs::remove(file);
     {std::ofstream invalid(file,std::ios::binary);invalid<<"not a glb";}
     check(!glb::load(file.u8string(),m,err)&&m.vertices.empty()&&!err.empty(),"GLB invalid-file handling");

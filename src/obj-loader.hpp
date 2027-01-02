@@ -8,6 +8,8 @@ struct Vertex {
     std::array<float, 3> position{};
     std::array<float, 3> normal{};
     std::array<float, 2> uv{};
+    // Unreal lightmap atlas coordinate, in top-left glTF texture space.
+    std::array<float, 2> lightmap_uv{};
 };
 struct Material {
     std::string name;
@@ -34,9 +36,14 @@ struct Material {
     float roughness = 0.5f;
     float opacity = 1.0f;
 };
+struct Lightmap {
+    int image = -1;
+    std::array<float, 4> scale{}, add{};
+};
 struct Submesh {
     std::string material_name;
     std::vector<Vertex> vertices;
+    Lightmap lightmap;
 };
 struct Mesh {
     std::vector<Vertex> vertices; // retained for compatibility/diagnostics

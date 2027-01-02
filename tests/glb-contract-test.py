@@ -30,4 +30,21 @@ tick=keys.split("void moveCameraKeys() {",1)[1].split("bool isInsideLightGizmo",
 assert 'walk_camera::move(read_walk_settings(settings),-horizontal' in tick
 assert 'write_walk_settings(settings,pose)' in tick
 assert 'camera_pan_x' not in tick and 'camera_zoom' not in tick
-print("GLB and local keyboard controls source contracts passed")
+# Unreal baked lightmaps have a second vertex stream, distinct per-node
+# batches and shared atlas GPU ownership. Both camera paths interpolate it.
+assert 'EPIC_lightmap_textures' in loader and 'node_lightmap(*node)' in loader
+assert 'lightmap_batches.emplace(key' in loader
+assert 'vb->num_tex = 2' in plugin and 'vec2_set(&lightmap_uv[i]' in plugin
+assert 'cached_atlas(item.lightmap.image)' in plugin
+assert 'release_render_materials(data)' in plugin and 'glb_owned_textures.clear()' in plugin
+assert 'float2 lightmap_uv : TEXCOORD1;' in shader
+assert 'o.lightmap_projective=float3(v.lightmap_uv,1.0)' in shader
+assert 'o.lightmap_projective=float3(v.lightmap_uv * perspective,perspective)' in shader
+assert 'v.lightmap_projective.xy/v.lightmap_projective.z' in shader
+assert 'uv+float2(0.0,0.5)' in shader and '0.01858136' in shader
+assert 'if(use_lightmap>0.5)' in shader
+assert 'return float4(ambient + direct + environment + emission, out_alpha)' in shader
+for uniform in ['lightmap_tex','use_lightmap','lightmap_intensity','lightmap_scale','lightmap_add']:
+    assert f'param_{uniform}' in plugin and f'"{uniform}"' in plugin
+assert 'use_unreal_lightmaps.exchange' in plugin and 'unreal_lightmap_intensity.exchange' in plugin
+print("GLB, Unreal lightmaps and local keyboard controls source contracts passed")
