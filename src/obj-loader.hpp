@@ -18,7 +18,8 @@ struct Material {
     std::string metallic_map;
     std::string roughness_map;
     // Embedded GLB image indices, -1 for no image. OBJ path maps stay unchanged.
-    int base_image = -1, normal_image = -1, metallic_roughness_image = -1, emissive_image = -1;
+    int base_image = -1, normal_image = -1, metallic_roughness_image = -1, emissive_image = -1, occlusion_image = -1;
+    float occlusion_strength = 1.0f;
     float normal_scale = 1.0f;
     int gltf_alpha_mode = 0; // 0 legacy OBJ, 1 opaque, 2 mask, 3 blend
     float alpha_cutoff = 0.5f;

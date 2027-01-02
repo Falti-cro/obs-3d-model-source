@@ -277,6 +277,9 @@ struct ModelSource {
     gs_eparam_t *param_specular_color = nullptr;
     gs_eparam_t *param_emissive_color = nullptr;
     gs_eparam_t *param_emissive_tex = nullptr;
+    gs_eparam_t *param_occlusion_tex = nullptr;
+    gs_eparam_t *param_use_occlusion = nullptr;
+    gs_eparam_t *param_occlusion_strength = nullptr;
     gs_eparam_t *param_lightmap_tex = nullptr;
     gs_eparam_t *param_use_lightmap = nullptr;
     gs_eparam_t *param_lightmap_scale = nullptr;
@@ -322,6 +325,7 @@ struct ModelSource {
         gs_texture_t *metallic_texture = nullptr;
         gs_texture_t *roughness_texture = nullptr;
         gs_texture_t *emissive_texture = nullptr;
+        gs_texture_t *occlusion_texture = nullptr;
         gs_texture_t *lightmap_texture = nullptr;
         obj::Lightmap lightmap;
         uint32_t vertex_count = 0;
@@ -2707,6 +2711,7 @@ bool upload_mesh(ModelSource *data)
             item.metallic_texture=cached_material(key+"/metallic",[&]{return upload_glb_image(data->mesh,item.material.metallic_roughness_image,2,item.material.metallic);});
             item.roughness_texture=cached_material(key+"/roughness",[&]{return upload_glb_image(data->mesh,item.material.metallic_roughness_image,1,item.material.roughness);});
             item.emissive_texture=cached_material(key+"/emissive",[&]{return upload_glb_image(data->mesh,item.material.emissive_image);});
+            item.occlusion_texture=cached_material(key+"/occlusion",[&]{return upload_glb_image(data->mesh,item.material.occlusion_image);});
             item.lightmap_texture=cached_atlas(item.lightmap.image);
             if(logged_batches<512) {
                 const auto it=diagnostic_atlases.find(item.lightmap.image);
@@ -2729,6 +2734,9 @@ bool upload_mesh(ModelSource *data)
         }
         for(const auto &entry:atlas_cache) if(entry.second) ++atlases;
         blog(LOG_INFO,"[3D Model] Unreal baked lighting: %zu draw batches, %zu unique atlases uploaded",batches,atlases);
+        size_t normal_mapped=0,ao_mapped=0;
+        for(const auto &m:data->render_materials) {if(m.normal_texture)++normal_mapped;if(m.occlusion_texture)++ao_mapped;}
+        blog(LOG_INFO,"[3D Model][LM] material detail normalBatches=%zu occlusionBatches=%zu; baked GLB linear color, energy-limited reflections, highlight shoulder",normal_mapped,ao_mapped);
         blog(LOG_INFO,"[3D Model][LM] upload summary total=%zu mapped=%zu GPU_mapped=%zu atlases=%zu/%zu unlit=%zu fallback=%zu detailOmitted=%zu",
              data->render_materials.size(),mapped,batches,atlases,atlas_cache.size(),unlit,data->render_materials.size()-batches-unlit,skipped_batches);
     }
@@ -3689,6 +3697,9 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_specular_color = gs_effect_get_param_by_name(data->effect, "specular_color");
         data->param_emissive_color = gs_effect_get_param_by_name(data->effect, "emissive_color");
         data->param_emissive_tex = gs_effect_get_param_by_name(data->effect, "emissive_tex");
+        data->param_occlusion_tex = gs_effect_get_param_by_name(data->effect,"occlusion_tex");
+        data->param_use_occlusion = gs_effect_get_param_by_name(data->effect,"use_occlusion");
+        data->param_occlusion_strength = gs_effect_get_param_by_name(data->effect,"occlusion_strength");
         data->param_lightmap_tex = gs_effect_get_param_by_name(data->effect,"lightmap_tex");
         data->param_use_lightmap = gs_effect_get_param_by_name(data->effect,"use_lightmap");
         data->param_lightmap_scale = gs_effect_get_param_by_name(data->effect,"lightmap_scale");
@@ -3741,6 +3752,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_studio_reflection_intensity || !data->param_use_environment ||
             !data->param_diffuse_tex || !data->param_normal_tex || !data->param_use_normal_map || !data->param_ambient_color || !data->param_specular_color ||
             !data->param_emissive_color || !data->param_emissive_tex || !data->param_use_emissive_map ||
+            !data->param_occlusion_tex || !data->param_use_occlusion || !data->param_occlusion_strength ||
             !data->param_lightmap_tex || !data->param_use_lightmap || !data->param_lightmap_scale ||
             !data->param_lightmap_add || !data->param_lightmap_intensity ||
             !data->param_gltf_alpha_mode || !data->param_alpha_cutoff || !data->param_shininess || !data->param_optical_density ||
@@ -4615,6 +4627,9 @@ void source_render(void *opaque, gs_effect_t *)
         gs_effect_set_vec4(data->param_emissive_color, &emissive_color);
         gs_effect_set_texture(data->param_emissive_tex, material.emissive_texture ? material.emissive_texture : data->fallback_texture);
         gs_effect_set_float(data->param_use_emissive_map, material.emissive_texture ? 1.0f : 0.0f);
+        gs_effect_set_texture(data->param_occlusion_tex,material.occlusion_texture?material.occlusion_texture:data->fallback_texture);
+        gs_effect_set_float(data->param_use_occlusion,material.occlusion_texture?1.0f:0.0f);
+        gs_effect_set_float(data->param_occlusion_strength,material.material.occlusion_strength);
         gs_effect_set_texture(data->param_lightmap_tex,material.lightmap_texture?material.lightmap_texture:data->fallback_texture);
         gs_effect_set_float(data->param_use_lightmap,frame_lightmaps&&material.lightmap_texture?1.0f:0.0f);
         gs_effect_set_float(data->param_lightmap_intensity,frame_lightmap_intensity);

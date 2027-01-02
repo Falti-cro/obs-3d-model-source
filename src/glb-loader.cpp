@@ -229,7 +229,7 @@ struct Importer {
         // renderer currently has one UV stream; mismatched secondary maps
         // are reported instead of being assigned visibly wrong coordinates.
         const cgltf_texture_view *primary=nullptr;
-        for(const auto *v:{&p.base_color_texture,&g->emissive_texture,&g->normal_texture,&p.metallic_roughness_texture}) {
+        for(const auto *v:{&p.base_color_texture,&g->emissive_texture,&g->normal_texture,&p.metallic_roughness_texture,&g->occlusion_texture}) {
             if(v->texture) {primary=v;break;}
         }
         if(primary) {result.uv=UVTransform(primary);result.textured=true;}
@@ -249,7 +249,8 @@ struct Importer {
             std::copy_n(g->emissive_factor,3,m.emissive.begin());
             if(g->has_emissive_strength)for(auto &v:m.emissive)v*=g->emissive_strength.emissive_strength;
             m.has_emissive=std::any_of(m.emissive.begin(),m.emissive.end(),[](float f){return f>0;});
-            if(g->occlusion_texture.texture)warn("Ambient-occlusion maps are not separately applied in the first GLB build.");
+            m.occlusion_image=mapped(g->occlusion_texture);
+            m.occlusion_strength=std::clamp(g->occlusion_texture.scale,0.0f,1.0f);
         }
         if(g->has_transmission || g->has_volume) warn("GLB transmission/volume glass is approximated; no refraction.");
         if(m.gltf_alpha_mode==3)warn("GLB blend transparency uses the existing renderer's depth ordering; overlapping transparent geometry may be approximate.");

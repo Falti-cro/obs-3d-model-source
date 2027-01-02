@@ -47,4 +47,13 @@ assert 'return float4(ambient + direct + environment + emission, out_alpha)' in 
 for uniform in ['lightmap_tex','use_lightmap','lightmap_intensity','lightmap_scale','lightmap_add']:
     assert f'param_{uniform}' in plugin and f'"{uniform}"' in plugin
 assert 'use_unreal_lightmaps.exchange' in plugin and 'unreal_lightmap_intensity.exchange' in plugin
+# Baked GLB uses linear factors, separate sRGB sampling, AO, corrected tangent
+# frame and energy-conserving metal handling. Legacy non-baked return remains.
+assert 'base_linear = max(diffuse_color.rgb,0.0)*SRGBToLinear(base_sample.rgb)' in shader
+assert 'base_linear*(1.0-metal)*irradiance*ao*normalDetail' in shader
+assert 'localEnergy*0.35' in shader and 'BakedShoulder(hdr)' in shader
+assert 'm.occlusion_image=mapped(g->occlusion_texture)' in loader
+assert 'cached_material(key+"/occlusion"' in plugin
+assert 'gs_effect_set_texture(data->param_occlusion_tex' in plugin
+assert 'float determinant=duv1.x*duv2.y-duv1.y*duv2.x' in shader
 print("GLB, Unreal lightmaps and local keyboard controls source contracts passed")
