@@ -71,6 +71,9 @@ uniform float occlusion_strength;
 uniform float use_lightmap;
 uniform float4 lightmap_scale;
 uniform float4 lightmap_add;
+uniform float use_lightmap_directionality;
+uniform float4 lightmap_directionality_scale;
+uniform float4 lightmap_directionality_add;
 uniform float lightmap_intensity;
 uniform float use_emissive_map;
 uniform float gltf_alpha_mode;
@@ -397,15 +400,21 @@ float3 SampleStudioEnvironment(float3 reflectionDirection, float roughnessValue)
 
 // Epic UE4 HQ lightmaps contain two vertically stacked coefficient fields.
 // Reference: EpicGames/GLTFWebViewer, NodeLightmap.ts (MIT, see third-party notice).
-float3 UnrealBakedIrradiance(float2 uv)
+float3 UnrealBakedIrradiance(float2 uv,float3 gltfNormal)
 {
     float4 coeff=lightmap_tex.Sample(textureSampler,uv);
-    float residual=lightmap_tex.Sample(textureSampler,uv+float2(0.0,0.5)).a;
+    float4 second=lightmap_tex.Sample(textureSampler,uv+float2(0.0,0.5));
+    float residual=second.a;
     float logL=(coeff.a+(residual-0.5)/255.0)*lightmap_scale.a+lightmap_add.a;
     float3 chroma=coeff.rgb*coeff.rgb*lightmap_scale.rgb+lightmap_add.rgb;
-    // Same approximate directionality as Epic's example viewer; UE4's full
-    // directional lightmap basis and post-processing are not reproduced here.
-    return max(0.0,exp2(clamp(logL,-32.0,32.0))-0.01858136)*max(chroma,0.0)*0.6;
+    float directionality=0.6;
+    if(use_lightmap_directionality>0.5) {
+        float4 sh=second*lightmap_directionality_scale+lightmap_directionality_add;
+        // UE evaluates its world-normal Y,Z,X basis. The exporter maps
+        // UE X,Y,Z to glTF X,Z,Y. The exact combined swizzle is therefore Z,Y,X.
+        directionality=max(0.0,dot(sh,float4(gltfNormal.zyx,1.0)));
+    }
+    return max(0.0,exp2(clamp(logL,-32.0,32.0))-0.01858136)*max(chroma,0.0)*directionality;
 }
 
 // glTF material factors are linear; base/emissive images are sRGB.
@@ -457,6 +466,18 @@ float3 ViewToWorldDirection(float3 d)
     d=float3(d.x,d.y*c+d.z*s,-d.y*s+d.z*c);
     s=sin(camera_orbit_y);c=cos(camera_orbit_y);
     return float3(d.x*c-d.z*s,d.y,d.x*s+d.z*c);
+}
+
+// Undo the normal transform, not the position transform: camera rotations,
+// then inverse object quaternion, then the original inverse-transpose scale.
+// This returns the exported glTF scene normal; baked light follows the model
+// without changing when OBS rotates/repositions the entire asset.
+float3 ViewToBakedSceneNormal(float3 d)
+{
+    d=ViewToWorldDirection(d);
+    d=RotateByQuaternion(d,float4(model_orientation.x,-model_orientation.yzw));
+    d*=max(float3(scale_x,scale_y,scale_z),float3(0.0001,0.0001,0.0001));
+    return normalize(d);
 }
 
 float3 BakedViewVector(ModelOutput v)
@@ -694,14 +715,18 @@ float4 PSModel(ModelOutput v) : TARGET {
     bool specularEnabled = illumination_model >= 2.0 || force_lighting > 0.5;
     if(use_lightmap>0.5) {
         float2 lmUV=v.lightmap_projective.xy/v.lightmap_projective.z;
-        float3 irradiance=UnrealBakedIrradiance(lmUV)*max(lightmap_intensity,0.0);
         float ao=1.0;
         if(use_occlusion>0.5)
             ao=lerp(1.0,occlusion_tex.Sample(materialSampler,uv).r,saturate(occlusion_strength));
         float3 eye=BakedViewVector(v);
         float3 surfaceN=geometricN;
         if(dot(surfaceN,eye)<0.0) {surfaceN=-surfaceN;N=-N;}
-        float normalDetail=BakedNormalDetail(N,surfaceN,v.view_pos/v.uv_projective.z,irradiance);
+        // Full HQ coefficient 1 evaluates the actual normal-mapped
+        // direction; never multiply the older gradient heuristic into it.
+        float3 irradiance=UnrealBakedIrradiance(lmUV,ViewToBakedSceneNormal(N))*max(lightmap_intensity,0.0);
+        float normalDetail=1.0;
+        if(use_lightmap_directionality<0.5)
+            normalDetail=BakedNormalDetail(N,surfaceN,v.view_pos/v.uv_projective.z,irradiance);
         float3 baked=base_linear*(1.0-metal)*irradiance*ao*normalDetail;
         // The reflection pass captures only diffuse/emissive scene energy.
         // No recursive probe sampling or studio highlight in the capture.

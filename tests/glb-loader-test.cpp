@@ -40,7 +40,7 @@ static void glb_fixture(const std::filesystem::path &path) {
 
 // Distinct node-level decode parameters on one shared material and atlas.
 // A third instance has no lightmap and a fourth references a missing UV set.
-static void epic_fixture(const std::filesystem::path &path) {
+static void epic_fixture(const std::filesystem::path &path,bool enhanced=true) {
     std::vector<unsigned char> bin;
     const float positions[9]={0,0,0,1,0,0,0,1,0};
     const float uv0[6]={0,0,1,0,0,1};
@@ -49,7 +49,15 @@ static void epic_fixture(const std::filesystem::path &path) {
     // The CPU loader only checks embedded bytes. GPU decode is exercised
     // separately with the official PNG atlases in the real Epic fixture.
     bin.insert(bin.end(),{137,80,78,71});
-    std::string json=R"({"asset":{"version":"2.0"},"extensionsUsed":["EPIC_lightmap_textures"],"extensionsRequired":["EPIC_lightmap_textures"],"extensions":{"EPIC_lightmap_textures":{"lightmaps":[{"texture":{"index":0,"texCoord":1},"lightmapScale":[1,2,3,4],"lightmapAdd":[0,0,0,-1],"coordinateScaleBias":[0.5,0.5,0.1,0.2]},{"texture":{"index":0,"texCoord":1},"lightmapScale":[2,3,4,5],"lightmapAdd":[0,0,0,-2],"coordinateScaleBias":[0.25,0.5,0.6,0.3]},{"texture":{"index":0,"texCoord":2},"lightmapScale":[1,1,1,1],"lightmapAdd":[0,0,0,0],"coordinateScaleBias":[1,1,0,0]}]}},"scene":0,"scenes":[{"nodes":[0,1,2,3]}],"nodes":[{"mesh":0,"extensions":{"EPIC_lightmap_textures":{"lightmap":0}}},{"mesh":0,"translation":[2,0,0],"extensions":{"EPIC_lightmap_textures":{"lightmap":1}}},{"mesh":0,"translation":[4,0,0]},{"mesh":0,"translation":[6,0,0],"extensions":{"EPIC_lightmap_textures":{"lightmap":2}}}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2},"material":0}]}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"occlusionTexture":{"index":0,"strength":0.65}}],"textures":[{"source":0}],"images":[{"bufferView":3,"mimeType":"image/png"}],"buffers":[{"byteLength":88}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":24},{"buffer":0,"byteOffset":84,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}]})";
+    std::string json=R"({"asset":{"version":"2.0"},"extensionsUsed":["EPIC_lightmap_textures"],"extensionsRequired":["EPIC_lightmap_textures"],"extensions":{"EPIC_lightmap_textures":{"lightmaps":[{"texture":{"index":0,"texCoord":1},"lightmapScale":[1,2,3,4],"lightmapAdd":[0,0,0,-1],"directionalityScale":[1,2,3,0],"directionalityAdd":[-0.25,0,0.5,0.8],"coordinateScaleBias":[0.5,0.5,0.1,0.2]},{"texture":{"index":0,"texCoord":1},"lightmapScale":[2,3,4,5],"lightmapAdd":[0,0,0,-2],"directionalityScale":[1,2,3],"coordinateScaleBias":[0.25,0.5,0.6,0.3]},{"texture":{"index":0,"texCoord":2},"lightmapScale":[1,1,1,1],"lightmapAdd":[0,0,0,0],"coordinateScaleBias":[1,1,0,0]}]}},"scene":0,"scenes":[{"nodes":[0,1,2,3]}],"nodes":[{"mesh":0,"extensions":{"EPIC_lightmap_textures":{"lightmap":0}}},{"mesh":0,"translation":[2,0,0],"extensions":{"EPIC_lightmap_textures":{"lightmap":1}}},{"mesh":0,"translation":[4,0,0]},{"mesh":0,"translation":[6,0,0],"extensions":{"EPIC_lightmap_textures":{"lightmap":2}}}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2},"material":0}]}],"materials":[{"pbrMetallicRoughness":{"baseColorTexture":{"index":0}},"occlusionTexture":{"index":0,"strength":0.65}}],"textures":[{"source":0}],"images":[{"bufferView":3,"mimeType":"image/png"}],"buffers":[{"byteLength":88}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":24},{"buffer":0,"byteOffset":84,"byteLength":4}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},{"bufferView":1,"componentType":5126,"count":3,"type":"VEC2"},{"bufferView":2,"componentType":5126,"count":3,"type":"VEC2"}]})";
+    if(!enhanced) {
+        const std::string fields[]={",\"directionalityScale\":[1,2,3,0],\"directionalityAdd\":[-0.25,0,0.5,0.8]",",\"directionalityScale\":[1,2,3]"};
+        for(const auto &fields_to_remove:fields) {
+            const auto offset=json.find(fields_to_remove);
+            check(offset!=std::string::npos,"Old GLB test fixture");
+            json.erase(offset,fields_to_remove.size());
+        }
+    }
     while(json.size()%4)json.push_back(' ');
     std::vector<unsigned char> bytes;
     u32(bytes,0x46546c67);u32(bytes,2);u32(bytes,static_cast<uint32_t>(28+json.size()+bin.size()));
@@ -95,15 +103,24 @@ int main() {
         const auto first=sub.vertices[0].lightmap_uv;
         if(near(sub.lightmap.scale[3],4)) {
             check(near(first[0],.2f)&&near(first[1],.2f)&&near(sub.lightmap.add[3],-1),"First atlas scale/bias & decode");
+            check(sub.lightmap.has_directionality&&near(sub.lightmap.directionality_scale[2],3)&&near(sub.lightmap.directionality_add[3],.8f),"Valid directional metadata retained per lightmap");
             check(sub.lightmap.diagnostic_index==0&&sub.lightmap.diagnostic_texcoord==1&&near(sub.lightmap.diagnostic_atlas[0],.5f),"First diagnostic mapping metadata");
         } else {
             check(near(sub.lightmap.scale[3],5)&&near(first[0],.65f)&&near(first[1],.25f)&&near(sub.lightmap.add[3],-2),"Second atlas scale/bias & decode");
+            check(!sub.lightmap.has_directionality,"Incomplete/malformed directional metadata retains valid scalar map");
             check(sub.lightmap.diagnostic_index==1&&sub.lightmap.diagnostic_texcoord==1&&near(sub.lightmap.diagnostic_atlas[0],.25f),"Second diagnostic mapping metadata");
         }
         ++baked;
     }
     check(baked==2&&unbaked==1,"Unreal mixed static/dynamic geometry");
     check(std::any_of(m.warnings.begin(),m.warnings.end(),[](const auto &w){return w.find("lightmap UV attribute is missing")!=std::string::npos;}),"Missing lightmap UV warning");
+    check(std::any_of(m.warnings.begin(),m.warnings.end(),[](const auto &w){return w.find("directionality metadata")!=std::string::npos;}),"Malformed directional lightmap warning");
+    fs::remove(file);
+    epic_fixture(file,false);
+    check(glb::load(file.u8string(),m,err),err.c_str());
+    baked=0;
+    for(const auto &sub:m.submeshes) if(sub.lightmap.image>=0) {++baked;check(!sub.lightmap.has_directionality,"Old GLB remains scalar");}
+    check(baked==2,"Legacy lightmap integrity");
     fs::remove(file);
     {std::ofstream invalid(file,std::ios::binary);invalid<<"not a glb";}
     check(!glb::load(file.u8string(),m,err)&&m.vertices.empty()&&!err.empty(),"GLB invalid-file handling");

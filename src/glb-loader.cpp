@@ -183,6 +183,14 @@ struct Importer {
                 lm.atlas[0]>0 && lm.atlas[1]>0 &&
                 lm.atlas[0]+lm.atlas[2]<=1.001f && lm.atlas[1]+lm.atlas[3]<=1.001f &&
                 lm.atlas[2]>=0 && lm.atlas[3]>=0;
+            // The original extension exports only HQ coefficient 0. Enhanced
+            // exporters also preserve both coefficient 1 range vectors.
+            const int dir_scale=j.field(token,"directionalityScale");
+            const int dir_add=j.field(token,"directionalityAdd");
+            lm.map.has_directionality=j.vec4(dir_scale,lm.map.directionality_scale) &&
+                                      j.vec4(dir_add,lm.map.directionality_add);
+            if(!lm.map.has_directionality && (dir_scale>=0 || dir_add>=0))
+                warn("Invalid Unreal lightmap directionality metadata; using scalar lighting for affected surfaces.");
             lm.map.diagnostic_index=static_cast<int>(&lm-lightmaps.data());
             lm.map.diagnostic_texcoord=lm.texcoord;
             lm.map.diagnostic_atlas=lm.atlas;

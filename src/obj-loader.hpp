@@ -40,6 +40,8 @@ struct Material {
 struct Lightmap {
     int image = -1;
     std::array<float, 4> scale{}, add{};
+    bool has_directionality = false;
+    std::array<float, 4> directionality_scale{}, directionality_add{};
     int diagnostic_index=-1, diagnostic_texcoord=-1;
     std::array<float,4> diagnostic_atlas{};
     std::string diagnostic_node;

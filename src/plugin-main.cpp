@@ -288,6 +288,9 @@ struct ModelSource {
     gs_eparam_t *param_use_lightmap = nullptr;
     gs_eparam_t *param_lightmap_scale = nullptr;
     gs_eparam_t *param_lightmap_add = nullptr;
+    gs_eparam_t *param_use_lightmap_directionality = nullptr;
+    gs_eparam_t *param_lightmap_directionality_scale = nullptr;
+    gs_eparam_t *param_lightmap_directionality_add = nullptr;
     gs_eparam_t *param_lightmap_intensity = nullptr;
     gs_eparam_t *param_use_emissive_map = nullptr;
     gs_eparam_t *param_gltf_alpha_mode = nullptr;
@@ -2598,6 +2601,8 @@ void log_baked_batch(const obj::Submesh &sub,const obj::Material &mat,const QIma
          lm.diagnostic_texcoord,gpu_ok?"OK":"FAILED");
     blog(LOG_INFO,"[3D Model][LM] map=%d atlasScaleBias=(%.6f %.6f %.6f %.6f) UV=(%.6f %.6f)..(%.6f %.6f) scale=(%.6f %.6f %.6f %.6f) add=(%.6f %.6f %.6f %.6f)",
          lm.diagnostic_index,a[0],a[1],a[2],a[3],lo[0],lo[1],hi[0],hi[1],s[0],s[1],s[2],s[3],d[0],d[1],d[2],d[3]);
+    if(lm.has_directionality)
+        blog(LOG_INFO,"[3D Model][LM] map=%d directional HQ coefficients present; CPU reference below uses original mesh normals (no normal map)",lm.diagnostic_index);
     if(lo[0]<-0.001||hi[0]>1.001||lo[1]<-0.001||hi[1]>0.501)
         blog(LOG_WARNING,"[3D Model][LM] map=%d UV exceeds upper-half HQ atlas bounds",lm.diagnostic_index);
     if(!atlas||atlas->isNull()||atlas->height()<2||atlas->height()%2) {
@@ -2621,7 +2626,15 @@ void log_baked_batch(const obj::Submesh &sub,const obj::Material &mat,const QIma
         const auto *q=atlas->constScanLine(y+atlas->height()/2)+4*x;
         const std::array<double,4> coeff{{p[0]/255.0,p[1]/255.0,p[2]/255.0,p[3]/255.0}};
         const double residual=q[3]/255.0;
-        const auto rgb=lightmap_diag::decode(coeff,residual,s,d);
+        double directionality=0.6;
+        if(lm.has_directionality) {
+            const std::array<double,4> second{{q[0]/255.0,q[1]/255.0,q[2]/255.0,q[3]/255.0}};
+            std::array<double,3> normal{};
+            for(size_t c=0;c<3;++c)
+                for(size_t k=0;k<3;++k) normal[c]+=sub.vertices[t*3+k].normal[c];
+            directionality=lightmap_diag::directional_factor(second,lm.directionality_scale,lm.directionality_add,normal);
+        }
+        const auto rgb=lightmap_diag::decode(coeff,residual,s,d,directionality);
         const double l=lightmap_diag::luminance(rgb);
         minimum=std::min(minimum,l);maximum=std::max(maximum,l);sum+=l;
         for(size_t c=0;c<3;++c)rgb_sum[c]+=rgb[c];
@@ -3755,6 +3768,9 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_use_lightmap = gs_effect_get_param_by_name(data->effect,"use_lightmap");
         data->param_lightmap_scale = gs_effect_get_param_by_name(data->effect,"lightmap_scale");
         data->param_lightmap_add = gs_effect_get_param_by_name(data->effect,"lightmap_add");
+        data->param_use_lightmap_directionality = gs_effect_get_param_by_name(data->effect,"use_lightmap_directionality");
+        data->param_lightmap_directionality_scale = gs_effect_get_param_by_name(data->effect,"lightmap_directionality_scale");
+        data->param_lightmap_directionality_add = gs_effect_get_param_by_name(data->effect,"lightmap_directionality_add");
         data->param_lightmap_intensity = gs_effect_get_param_by_name(data->effect,"lightmap_intensity");
         data->param_use_emissive_map = gs_effect_get_param_by_name(data->effect, "use_emissive_map");
         data->param_gltf_alpha_mode = gs_effect_get_param_by_name(data->effect, "gltf_alpha_mode");
@@ -3809,6 +3825,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_occlusion_tex || !data->param_use_occlusion || !data->param_occlusion_strength ||
             !data->param_lightmap_tex || !data->param_use_lightmap || !data->param_lightmap_scale ||
             !data->param_lightmap_add || !data->param_lightmap_intensity ||
+            !data->param_use_lightmap_directionality || !data->param_lightmap_directionality_scale ||
+            !data->param_lightmap_directionality_add ||
             !data->param_gltf_alpha_mode || !data->param_alpha_cutoff || !data->param_shininess || !data->param_optical_density ||
             !data->param_illumination_model || !data->param_force_lighting || !data->param_has_ambient || !data->param_has_specular ||
             !data->param_has_emissive || !data->param_has_shininess || !data->param_has_optical_density ||
@@ -4512,6 +4530,15 @@ bool draw_model_materials(ModelSource *data,float radians,bool frame_force_light
         vec4_set(&lm_add,material.lightmap.add[0],material.lightmap.add[1],material.lightmap.add[2],material.lightmap.add[3]);
         gs_effect_set_vec4(data->param_lightmap_scale,&lm_scale);
         gs_effect_set_vec4(data->param_lightmap_add,&lm_add);
+        const auto &ds=material.lightmap.directionality_scale;
+        const auto &da=material.lightmap.directionality_add;
+        vec4 dir_scale,dir_add;
+        vec4_set(&dir_scale,ds[0],ds[1],ds[2],ds[3]);
+        vec4_set(&dir_add,da[0],da[1],da[2],da[3]);
+        gs_effect_set_vec4(data->param_lightmap_directionality_scale,&dir_scale);
+        gs_effect_set_vec4(data->param_lightmap_directionality_add,&dir_add);
+        gs_effect_set_float(data->param_use_lightmap_directionality,
+            frame_lightmaps&&material.lightmap_texture&&material.lightmap.has_directionality?1.0f:0.0f);
         gs_effect_set_float(data->param_gltf_alpha_mode, static_cast<float>(material.material.gltf_alpha_mode));
         gs_effect_set_float(data->param_alpha_cutoff, material.material.alpha_cutoff);
         gs_set_cull_mode(material.material.double_sided ? GS_NEITHER : GS_BACK);
