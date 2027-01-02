@@ -100,6 +100,8 @@ uniform float roughness;
 uniform float use_metallic_map;
 uniform float use_roughness_map;
 uniform texture2d scene_tex;
+uniform texture2d cached_model_depth_tex;
+uniform float use_cached_model_depth;
 uniform float scene_plane_width;
 uniform float scene_plane_height;
 uniform float scene_plane_x;
@@ -121,6 +123,11 @@ sampler_state materialSampler {
     Filter = Linear;
     AddressU = Wrap;
     AddressV = Wrap;
+};
+sampler_state cachedDepthSampler {
+    Filter = Point;
+    AddressU = Clamp;
+    AddressV = Clamp;
 };
 sampler_state environmentSampler {
     Filter = Linear;
@@ -305,6 +312,15 @@ SceneOutput VSScenePlane(SceneInput v) {
 }
 
 float4 PSScenePlane(SceneOutput v) : TARGET {
+    // When the static model has been cached, its hardware depth is stored
+    // as R32F at the same viewport. Reproduce the original GS_GREATER
+    // occlusion test per pixel, without redrawing any model triangles.
+    // Debug planes intentionally bypass the model depth, as before.
+    if(use_cached_model_depth>0.5 && scene_plane_debug_mode<0.5) {
+        float2 screenUV=v.pos.xy/float2(max(width,1.0),max(height,1.0));
+        float modelDepth=cached_model_depth_tex.Sample(cachedDepthSampler,screenUV).r;
+        if(v.pos.z<=modelDepth+0.00000006) discard;
+    }
     float2 uv = v.uv_projective.xy / v.uv_projective.z;
     // Explicit calibration grid separates geometry from live texture capture.
     if (scene_plane_debug_mode > 1.5 && scene_plane_debug_mode < 2.5) {
@@ -766,6 +782,21 @@ float4 PSModel(ModelOutput v) : TARGET {
     // physically simulated by this real-time renderer.
     return float4(ambient + direct + environment + emission, out_alpha);
 }
+// Depth-only cache uses exactly the same projected position and alpha
+// coverage as PSModel. POSITION is SV_Position for the OBS D3D11 PS input.
+float4 PSModelDepth(ModelOutput v) : TARGET {
+    float2 uv=v.uv_projective.xy/v.uv_projective.z;
+    float alpha=diffuse_color.a*opacity;
+    if(use_texture>0.5) alpha*=diffuse_tex.Sample(materialSampler,uv).a;
+    if(gltf_alpha_mode>1.5 && gltf_alpha_mode<2.5 && alpha<alpha_cutoff) discard;
+    if(gltf_alpha_mode>2.5 && alpha<=0.001) discard;
+    return float4(v.pos.z,0.0,0.0,1.0);
+}
+
+float4 PSModelCacheCopy(ScreenInput v) : TARGET {
+    return target_tex.Sample(textureSampler,v.uv);
+}
+
 // Lightweight FXAA-style edge smoothing. This is a single additional
 // pixel-shader pass over the already rendered model texture; it requires no
 // multisampled render target and uses only OBS' standard effect/texture API.
@@ -859,6 +890,18 @@ technique Draw {
     }
 }
 
+technique ModelDepth {
+    pass {
+        vertex_shader = VSModel(v);
+        pixel_shader = PSModelDepth(v);
+    }
+}
+technique ModelCacheCopy {
+    pass {
+        vertex_shader = VSDefault(v);
+        pixel_shader = PSModelCacheCopy(v);
+    }
+}
 technique ProbeFilter {
     pass {
         vertex_shader = VSDefault(v);

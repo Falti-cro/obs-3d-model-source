@@ -34,7 +34,8 @@ assert "p.z += position_z" in scene_shader
 assert "position_x + camera_pan_x" in scene_shader and "position_y + camera_pan_y" in scene_shader
 assert "SourceRenderGuard render_guard(data)" in plugin
 assert "pending_view_slot.exchange(-1)" in plugin
-assert "liveScene || data->view_transition_active" in plugin
+assert "liveScene || model_animated" in plugin
+assert "cache_requested=!continuousMode&&liveScene&&!model_animated" in plugin
 assert "focalLength / viewDepth" in scene_shader
 assert "mul(float4(p, 1.0), ViewProj)" in scene_shader
 assert "if (color.a <= 0.001)" in scene_shader and "discard;" in scene_shader

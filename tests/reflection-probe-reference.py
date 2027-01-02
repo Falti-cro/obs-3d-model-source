@@ -53,7 +53,7 @@ assert "gs_texrender_destroy(data->reflection_probe_target)" in plugin
 assert "frame_lightmaps||data->studio_reflection_intensity<=0.0f" in plugin
 assert "gs_effect_set_texture(data->param_reflection_probe_tex,probe_texture?probe_texture:data->fallback_texture)" in plugin
 assert "data->reflection_probe_valid=complete&&prefilter_reflection_probe(data)" in plugin
-assert plugin.index("update_reflection_probe(data,",plugin.index("void source_render"))<plugin.index("gs_texrender_begin(data->target",plugin.index("void source_render"))
+assert plugin.index("update_reflection_probe(data,",plugin.index("void source_render"))<plugin.index("prepare_static_model_cache(data,",plugin.index("void source_render"))<plugin.index("gs_texrender_begin(data->target",plugin.index("void source_render"))
 assert "gs_blend_state_pop()" in plugin[plugin.index("void update_reflection_probe"):plugin.index("void source_render")]
 # Packed filtered atlas must have no overlap/bleed across faces or levels.
 sizes=(128,64,32,16,8)

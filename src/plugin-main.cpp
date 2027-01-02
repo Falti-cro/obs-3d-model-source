@@ -312,6 +312,8 @@ struct ModelSource {
     gs_eparam_t *param_use_metallic_map = nullptr;
     gs_eparam_t *param_use_roughness_map = nullptr;
     gs_eparam_t *param_scene_tex = nullptr;
+    gs_eparam_t *param_cached_model_depth_tex = nullptr;
+    gs_eparam_t *param_use_cached_model_depth = nullptr;
     gs_eparam_t *param_scene_plane_width = nullptr;
     gs_eparam_t *param_scene_plane_height = nullptr;
     gs_eparam_t *param_scene_plane_x = nullptr;
@@ -354,6 +356,16 @@ struct ModelSource {
     float environment_intensity = 1.0f;
     float studio_reflection_intensity = 1.0f;
     gs_texrender_t *target = nullptr;
+    gs_texrender_t *model_color_cache = nullptr;
+    gs_texrender_t *model_depth_cache = nullptr;
+    bool model_cache_valid = false;
+    bool model_cache_failed = false;
+    uint32_t model_cache_width = 0, model_cache_height = 0;
+    float model_cache_depth_range = 0.0f;
+    std::atomic<uint64_t> model_cache_revision{1};
+    uint64_t model_cache_built_revision = 0;
+    uint64_t reflection_probe_generation = 0, model_cache_probe_generation = 0;
+    uint64_t model_cache_reuses = 0;
     // Graphics-thread-owned targets, allocated once per distinct live scene.
     std::unordered_map<std::string, gs_texrender_t *> scene_targets;
     gs_vertbuffer_t *scene_plane_vertices = nullptr;
@@ -2433,6 +2445,16 @@ void autorotate_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed
 
 void release_render_materials(ModelSource *data)
 {
+    if(data->model_color_cache) {
+        gs_texrender_destroy(data->model_color_cache);
+        data->model_color_cache=nullptr;
+    }
+    if(data->model_depth_cache) {
+        gs_texrender_destroy(data->model_depth_cache);
+        data->model_depth_cache=nullptr;
+    }
+    data->model_cache_valid=false;
+    data->model_cache_failed=false;
     if(data->reflection_probe_target) {
         gs_texrender_destroy(data->reflection_probe_target);
         data->reflection_probe_target=nullptr;
@@ -3752,6 +3774,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_use_metallic_map = gs_effect_get_param_by_name(data->effect, "use_metallic_map");
         data->param_use_roughness_map = gs_effect_get_param_by_name(data->effect, "use_roughness_map");
         data->param_scene_tex = gs_effect_get_param_by_name(data->effect, "scene_tex");
+        data->param_cached_model_depth_tex=gs_effect_get_param_by_name(data->effect,"cached_model_depth_tex");
+        data->param_use_cached_model_depth=gs_effect_get_param_by_name(data->effect,"use_cached_model_depth");
         data->param_scene_plane_width = gs_effect_get_param_by_name(data->effect, "scene_plane_width");
         data->param_scene_plane_height = gs_effect_get_param_by_name(data->effect, "scene_plane_height");
         data->param_scene_plane_x = gs_effect_get_param_by_name(data->effect, "scene_plane_x");
@@ -3786,7 +3810,8 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_has_roughness || !data->param_diffuse_color || !data->param_opacity || !data->param_use_texture ||
             !data->param_metallic || !data->param_roughness || !data->param_metallic_tex ||
             !data->param_roughness_tex || !data->param_use_metallic_map || !data->param_use_roughness_map ||
-            !data->param_scene_tex || !data->param_scene_plane_width || !data->param_scene_plane_height ||
+            !data->param_scene_tex || !data->param_cached_model_depth_tex || !data->param_use_cached_model_depth ||
+            !data->param_scene_plane_width || !data->param_scene_plane_height ||
             !data->param_scene_plane_x || !data->param_scene_plane_y || !data->param_scene_plane_z ||
             !data->param_scene_plane_yaw || !data->param_scene_plane_pitch || !data->param_scene_plane_roll ||
             !data->param_scene_plane_debug_mode || !data->scene_plane_vertices) {
@@ -4238,6 +4263,8 @@ void source_update(void *opaque, obs_data_t *settings)
     // The GUI event loop observes this revision after the source update.
     if(dolly_changed)
         data->camera_ui_revision->fetch_add(1,std::memory_order_release);
+    // Publish invalidation after all source settings have been applied.
+    data->model_cache_revision.fetch_add(1,std::memory_order_release);
 }
 
 uint32_t source_width(void *opaque) { return static_cast<ModelSource *>(opaque)->width; }
@@ -4622,11 +4649,124 @@ void update_reflection_probe(ModelSource *data,float radians,bool frame_lightmap
     gs_set_cull_mode(old_cull);
     gs_texrender_end(data->reflection_probe_target);
     data->reflection_probe_valid=complete&&prefilter_reflection_probe(data);
+    ++data->reflection_probe_generation;
     data->reflection_probe_state=state;
     if(data->reflection_probe_valid)
         blog(LOG_INFO,"[3D Model][Reflection] Scene probe 6x256 captured and 5 GGX roughness levels filtered, position=(%.2f %.2f %.2f)",center[0],center[1],center[2]);
     else
         blog(LOG_WARNING,"[3D Model][Reflection] Scene probe/prefilter unavailable; using studio fallback");
+}
+
+// Model depth must be generated using the exact same mesh projection,
+// culling, alpha coverage, reversed depth function and depth range as the
+// shaded color. Never draw the live plane into either static cache.
+bool draw_static_model_depth(ModelSource *data,float radians)
+{
+    bool drew=false;
+    gs_blend_state_push();
+    gs_enable_blending(false);
+    for(const auto &material:data->render_materials) {
+        bind_shared_model_uniforms(data,radians,false);
+        vec4 diffuse;
+        vec4_set(&diffuse,material.material.diffuse[0],material.material.diffuse[1],material.material.diffuse[2],1.0f);
+        gs_effect_set_vec4(data->param_diffuse_color,&diffuse);
+        gs_effect_set_float(data->param_opacity,material.material.opacity);
+        gs_effect_set_float(data->param_gltf_alpha_mode,static_cast<float>(material.material.gltf_alpha_mode));
+        gs_effect_set_float(data->param_alpha_cutoff,material.material.alpha_cutoff);
+        gs_effect_set_float(data->param_use_texture,material.texture?1.0f:0.0f);
+        gs_effect_set_texture(data->param_diffuse_tex,material.texture?material.texture:data->fallback_texture);
+        gs_set_cull_mode(material.material.double_sided?GS_NEITHER:GS_BACK);
+        while(gs_effect_loop(data->effect,"ModelDepth")) {
+            gs_load_vertexbuffer(material.vertex_buffer);
+            gs_draw(GS_TRIS,0,material.vertex_count);
+            drew=true;
+        }
+    }
+    gs_blend_state_pop();
+    return drew;
+}
+
+bool begin_static_model_target(gs_texrender_t *target,ModelSource *data,float depth_range)
+{
+    if(!target) return false;
+    gs_texrender_reset(target);
+    if(!gs_texrender_begin(target,data->width,data->height)) return false;
+    vec4 clear;
+    vec4_zero(&clear);
+    gs_clear(GS_CLEAR_COLOR|GS_CLEAR_DEPTH,&clear,0.0f,0);
+    gs_ortho(0.0f,static_cast<float>(data->width),0.0f,static_cast<float>(data->height),-depth_range,depth_range);
+    gs_enable_depth_test(true);
+    gs_depth_function(GS_GREATER);
+    gs_set_cull_mode(GS_BACK);
+    return true;
+}
+
+bool prepare_static_model_cache(ModelSource *data,float radians,bool force,bool baked,float intensity,float depth_range)
+{
+    const uint64_t revision=data->model_cache_revision.load(std::memory_order_acquire);
+    if(data->model_cache_valid && data->model_cache_built_revision==revision &&
+       data->model_cache_probe_generation==data->reflection_probe_generation &&
+       data->model_cache_width==data->width && data->model_cache_height==data->height &&
+       data->model_cache_depth_range==depth_range && data->snapshot_valid.load()) {
+        ++data->model_cache_reuses;
+        if(data->model_cache_reuses==1||data->model_cache_reuses%300==0)
+            blog(LOG_INFO,"[3D Model][StaticCache] Reused model RGB/depth for %llu frames; only live scene planes rendered",
+                 static_cast<unsigned long long>(data->model_cache_reuses));
+        return true;
+    }
+    if(data->model_cache_failed) return false; // no repeated allocation failure this model
+    data->model_cache_valid=false;
+    if(!data->model_color_cache) data->model_color_cache=gs_texrender_create(GS_RGBA,GS_Z24_S8);
+    if(!data->model_depth_cache) data->model_depth_cache=gs_texrender_create(GS_R32F,GS_Z24_S8);
+    bool color_ok=false,depth_ok=false;
+    auto cull=gs_get_cull_mode();
+    if(begin_static_model_target(data->model_color_cache,data,depth_range)) {
+        color_ok=draw_model_materials(data,radians,force,baked,intensity);
+        gs_texrender_end(data->model_color_cache);
+    }
+    if(color_ok && begin_static_model_target(data->model_depth_cache,data,depth_range)) {
+        depth_ok=draw_static_model_depth(data,radians);
+        gs_texrender_end(data->model_depth_cache);
+    }
+    gs_set_cull_mode(cull);
+    gs_enable_depth_test(false);
+    data->model_cache_valid=color_ok&&depth_ok&&gs_texrender_get_texture(data->model_color_cache)&&
+        gs_texrender_get_texture(data->model_depth_cache);
+    if(!data->model_cache_valid) {
+        data->model_cache_failed=true;
+        blog(LOG_WARNING,"[3D Model][StaticCache] RGB/depth cache unavailable; using original full scene renderer");
+        return false;
+    }
+    data->model_cache_width=data->width;
+    data->model_cache_height=data->height;
+    data->model_cache_depth_range=depth_range;
+    data->model_cache_built_revision=revision;
+    data->model_cache_probe_generation=data->reflection_probe_generation;
+    data->model_cache_reuses=0;
+    blog(LOG_INFO,"[3D Model][StaticCache] Model color + depth rasterized once (%ux%u); %zu batches cached; live planes remain per-frame",
+         data->width,data->height,data->render_materials.size());
+    return true;
+}
+
+bool copy_static_model_color(ModelSource *data)
+{
+    auto *tex=gs_texrender_get_texture(data->model_color_cache);
+    if(!tex) return false;
+    gs_enable_depth_test(false);
+    gs_set_cull_mode(GS_NEITHER);
+    gs_blend_state_push();
+    gs_enable_blending(false);
+    gs_effect_set_texture(data->param_target_tex,tex);
+    bool copied=false;
+    while(gs_effect_loop(data->effect,"ModelCacheCopy")) {
+        gs_draw_sprite(tex,0,data->width,data->height);
+        copied=true;
+    }
+    gs_blend_state_pop();
+    gs_enable_depth_test(true);
+    gs_depth_function(GS_GREATER);
+    gs_set_cull_mode(GS_BACK);
+    return copied;
 }
 
 void source_render(void *opaque, gs_effect_t *)
@@ -4679,12 +4819,13 @@ void source_render(void *opaque, gs_effect_t *)
     planes.erase(std::remove_if(planes.begin(), planes.end(),
         [](const scene_planes::Plane &p) { return !p.active(); }), planes.end());
     const bool liveScene = !planes.empty();
+    const bool model_animated=data->autorotate_enabled[0].load()||data->autorotate_enabled[1].load()||data->autorotate_enabled[2].load()||data->view_transition_active;
     std::unordered_set<std::string> wanted;
     for (const auto &plane : planes) {
         if (!plane.name.empty() && plane.debug_mode != 2) wanted.insert(plane.name);
     }
     prune_scene_captures(data, wanted);
-    const bool refreshSnapshot = !data->snapshot_valid.load() || continuousMode || liveScene || data->view_transition_active ||
+    const bool refreshSnapshot = !data->snapshot_valid.load() || continuousMode || liveScene || model_animated ||
         (editorOpen && (data->last_snapshot_time.time_since_epoch().count() == 0 ||
          now - data->last_snapshot_time >= snapshotInterval));
     if (!refreshSnapshot) {
@@ -4771,25 +4912,6 @@ void source_render(void *opaque, gs_effect_t *)
     const bool frame_lightmaps=data->use_unreal_lightmaps.load(std::memory_order_relaxed);
     const float frame_lightmap_intensity=data->unreal_lightmap_intensity.load(std::memory_order_relaxed);
     update_reflection_probe(data,0.01745329251994329577f,frame_lightmaps,frame_lightmap_intensity,now);
-    gs_texrender_reset(data->target);
-    if (!gs_texrender_begin(data->target, data->width, data->height)) {
-        if (!data->texrender_failure_logged) {
-            
-            data->texrender_failure_logged = true;
-        }
-        return;
-    }
-
-    if (caller_state_changed) {
-        gs_rect internal_viewport{};
-        gs_get_viewport(&internal_viewport);
-        
-    }
-
-    // Keep the pixel-space target; VSModel now applies perspective before this orthographic canvas mapping.
-    vec4 clear;
-    vec4_zero(&clear);
-    gs_clear(GS_CLEAR_COLOR | GS_CLEAR_DEPTH, &clear, 0.0f, 0);
     scene_depth::Bounds depth_bounds;
     depth_bounds.minimum = {{data->model_bounds_min[0], data->model_bounds_min[1], data->model_bounds_min[2]}};
     depth_bounds.maximum = {{data->model_bounds_max[0], data->model_bounds_max[1], data->model_bounds_max[2]}};
@@ -4809,13 +4931,40 @@ void source_render(void *opaque, gs_effect_t *)
         max_depth = std::max(max_depth, scene_depth::half_range(depth_bounds));
     }
     const float depth_range = static_cast<float>(max_depth);
+    // Only the static snapshot + live-plane case opts in. Camera flights,
+    // autorotation and Continuous Rendering retain the original renderer.
+    const bool cache_requested=!continuousMode&&liveScene&&!model_animated;
+    const float radians = 0.01745329251994329577f;
+    bool use_cached_model=false;
+    if(cache_requested)
+        use_cached_model=prepare_static_model_cache(data,radians,frame_force_lighting,frame_lightmaps,frame_lightmap_intensity,depth_range);
+    else
+        data->model_cache_valid=false;
+
+    gs_texrender_reset(data->target);
+    if (!gs_texrender_begin(data->target, data->width, data->height)) {
+        if (!data->texrender_failure_logged) {
+            
+            data->texrender_failure_logged = true;
+        }
+        return;
+    }
+
+    if (caller_state_changed) {
+        gs_rect internal_viewport{};
+        gs_get_viewport(&internal_viewport);
+        
+    }
+
+    // Keep the pixel-space target; VSModel now applies perspective before this orthographic canvas mapping.
+    vec4 clear;
+    vec4_zero(&clear);
+    gs_clear(GS_CLEAR_COLOR | GS_CLEAR_DEPTH, &clear, 0.0f, 0);
     gs_ortho(0.0f, static_cast<float>(data->width),
              0.0f, static_cast<float>(data->height), -depth_range, depth_range);
     gs_enable_depth_test(true);
     gs_depth_function(GS_GREATER);
     gs_set_cull_mode(GS_BACK);
-
-    const float radians = 0.01745329251994329577f;
 
     if (!data->lighting_diagnostics_logged) {
         
@@ -4847,7 +4996,18 @@ void source_render(void *opaque, gs_effect_t *)
         data->lm_diag_seen=true;
         data->lm_diag_pending=false;
     }
-    const bool model_pass=draw_model_materials(data,radians,frame_force_lighting,frame_lightmaps,frame_lightmap_intensity);
+    bool model_pass=false;
+    if(use_cached_model) {
+        model_pass=copy_static_model_color(data);
+        if(!model_pass) {
+            use_cached_model=false;
+            data->model_cache_valid=false;
+            data->model_cache_failed=true;
+            blog(LOG_WARNING,"[3D Model][StaticCache] Color blit failed; using original model pass");
+        }
+    }
+    if(!use_cached_model)
+        model_pass=draw_model_materials(data,radians,frame_force_lighting,frame_lightmaps,frame_lightmap_intensity);
     gs_set_cull_mode(GS_BACK);
     // Draw distant centres first for overlapping translucent scene textures.
     // The existing per-pixel depth test still determines desk/model occlusion.
@@ -4887,6 +5047,9 @@ void source_render(void *opaque, gs_effect_t *)
         const auto scene_plane_yaw = plane.yaw;
         const auto scene_plane_debug_mode = plane.debug_mode;
         gs_effect_set_texture(data->param_scene_tex, live_scene_texture ? live_scene_texture : data->fallback_texture);
+        auto *cached_depth=use_cached_model?gs_texrender_get_texture(data->model_depth_cache):nullptr;
+        gs_effect_set_texture(data->param_cached_model_depth_tex,cached_depth?cached_depth:data->fallback_texture);
+        gs_effect_set_float(data->param_use_cached_model_depth,cached_depth?1.0f:0.0f);
         gs_effect_set_float(data->param_scene_plane_debug_mode, (float)scene_plane_debug_mode);
         gs_effect_set_float(data->param_scene_plane_width, scene_plane_width);
         gs_effect_set_float(data->param_scene_plane_height, scene_plane_height);
