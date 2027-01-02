@@ -15,7 +15,8 @@ assert 'data->force_lighting.exchange(next_force_lighting)' in update
 assert 'data->snapshot_valid.store(false)' in update[update.index('data->force_lighting.exchange(next_force_lighting)'):]
 
 assert "data->force_lighting.load(std::memory_order_relaxed)" in plugin
-loop = plugin.index("for (const auto &material : data->render_materials)", plugin.index("void source_render"))
+loop = plugin.index("for (const auto &material : data->render_materials)", plugin.index("bool draw_model_materials"))
+assert "draw_model_materials(data,radians,frame_force_lighting,frame_lightmaps,frame_lightmap_intensity)" in plugin[plugin.index("void source_render"):]
 tech = plugin.index('gs_effect_loop(data->effect, "Custom1")', loop)
 assert plugin.index("bind_shared_model_uniforms(data, radians, frame_force_lighting)", loop) < tech
 assert "gs_effect_set_float(data->param_force_lighting" in plugin[plugin.index("void bind_shared_model_uniforms"):loop]

@@ -270,6 +270,9 @@ struct ModelSource {
     gs_eparam_t *param_environment_intensity = nullptr;
     gs_eparam_t *param_studio_reflection_intensity = nullptr;
     gs_eparam_t *param_use_environment = nullptr;
+    gs_eparam_t *param_reflection_probe_tex = nullptr;
+    gs_eparam_t *param_use_reflection_probe = nullptr;
+    gs_eparam_t *param_probe_capture = nullptr;
     gs_eparam_t *param_diffuse_tex = nullptr;
     gs_eparam_t *param_normal_tex = nullptr;
     gs_eparam_t *param_use_normal_map = nullptr;
@@ -341,6 +344,11 @@ struct ModelSource {
     bool model_bounds_valid = false;
     gs_texture_t *fallback_texture = nullptr;
     gs_texture_t *environment_texture = nullptr;
+    gs_texrender_t *reflection_probe_target = nullptr;
+    bool reflection_probe_valid = false;
+    bool reflection_probe_attempted = false;
+    std::array<float,14> reflection_probe_state{};
+    std::chrono::steady_clock::time_point reflection_probe_time{};
     float environment_intensity = 1.0f;
     float studio_reflection_intensity = 1.0f;
     gs_texrender_t *target = nullptr;
@@ -2423,6 +2431,12 @@ void autorotate_hotkey(void *opaque, obs_hotkey_id, obs_hotkey_t *, bool pressed
 
 void release_render_materials(ModelSource *data)
 {
+    if(data->reflection_probe_target) {
+        gs_texrender_destroy(data->reflection_probe_target);
+        data->reflection_probe_target=nullptr;
+    }
+    data->reflection_probe_valid=false;
+    data->reflection_probe_attempted=false;
     for (auto &material : data->render_materials) {
         if (material.vertex_buffer) gs_vertexbuffer_destroy(material.vertex_buffer);
         if (material.material.gltf_alpha_mode==0) {
@@ -3690,6 +3704,9 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_environment_intensity = gs_effect_get_param_by_name(data->effect, "environment_intensity");
         data->param_studio_reflection_intensity = gs_effect_get_param_by_name(data->effect, "studio_reflection_intensity");
         data->param_use_environment = gs_effect_get_param_by_name(data->effect, "use_environment");
+        data->param_reflection_probe_tex=gs_effect_get_param_by_name(data->effect,"reflection_probe_tex");
+        data->param_use_reflection_probe=gs_effect_get_param_by_name(data->effect,"use_reflection_probe");
+        data->param_probe_capture=gs_effect_get_param_by_name(data->effect,"probe_capture");
         data->param_diffuse_tex = gs_effect_get_param_by_name(data->effect, "diffuse_tex");
         data->param_normal_tex = gs_effect_get_param_by_name(data->effect, "normal_tex");
         data->param_use_normal_map = gs_effect_get_param_by_name(data->effect, "use_normal_map");
@@ -3750,6 +3767,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_light_intensity || !data->param_ambient_intensity || !data->param_specular_intensity ||
             !data->param_environment_tex || !data->param_environment_intensity ||
             !data->param_studio_reflection_intensity || !data->param_use_environment ||
+            !data->param_reflection_probe_tex || !data->param_use_reflection_probe || !data->param_probe_capture ||
             !data->param_diffuse_tex || !data->param_normal_tex || !data->param_use_normal_map || !data->param_ambient_color || !data->param_specular_color ||
             !data->param_emissive_color || !data->param_emissive_tex || !data->param_use_emissive_map ||
             !data->param_occlusion_tex || !data->param_use_occlusion || !data->param_occlusion_strength ||
@@ -4393,6 +4411,174 @@ void bind_shared_model_uniforms(ModelSource *data, float radians, bool force_lig
     gs_effect_set_float(data->param_studio_reflection_intensity, data->studio_reflection_intensity);
 }
 
+// A low-resolution, cached scene reflection probe. Captures six directions
+// into an ordinary 2D atlas (OBS 28-compatible), without external assets.
+struct ProbeFace {
+    std::array<float,3> center;
+    float yaw;
+    float pitch;
+};
+bool draw_model_materials(ModelSource *data,float radians,bool frame_force_lighting,
+                          bool frame_lightmaps,float frame_lightmap_intensity,
+                          const ProbeFace *capture=nullptr)
+{
+    bool model_pass = false;
+    for (const auto &material : data->render_materials) {
+        // OBS clears effect parameter values at technique end; rebind the
+        // shared model state before each material technique.
+        if(capture && material.material.gltf_alpha_mode==3) continue;
+        bind_shared_model_uniforms(data, radians, frame_force_lighting);
+        auto *probe_texture=(!capture&&frame_lightmaps&&data->reflection_probe_valid&&data->reflection_probe_target)
+            ? gs_texrender_get_texture(data->reflection_probe_target) : nullptr;
+        gs_effect_set_float(data->param_probe_capture,capture?1.0f:0.0f);
+        gs_effect_set_float(data->param_use_reflection_probe,probe_texture?1.0f:0.0f);
+        gs_effect_set_texture(data->param_reflection_probe_tex,probe_texture?probe_texture:data->fallback_texture);
+        if(capture) {
+            // The six cameras see the very same scene geometry and baked
+            // textures, with no view-dependent secondary specular or recursion.
+            gs_effect_set_float(data->param_width,256.0f);
+            gs_effect_set_float(data->param_height,256.0f);
+            gs_effect_set_float(data->param_walk_mode,1.0f);
+            gs_effect_set_float(data->param_walk_x,capture->center[0]);
+            gs_effect_set_float(data->param_walk_y,capture->center[1]);
+            gs_effect_set_float(data->param_walk_z,capture->center[2]);
+            gs_effect_set_float(data->param_walk_yaw,capture->yaw);
+            gs_effect_set_float(data->param_walk_pitch,capture->pitch);
+            gs_effect_set_float(data->param_walk_fov,90.0f);
+            gs_effect_set_float(data->param_specular_intensity,0.0f);
+            gs_effect_set_float(data->param_studio_reflection_intensity,0.0f);
+            gs_effect_set_float(data->param_use_environment,0.0f);
+            gs_effect_set_texture(data->param_environment_tex,data->fallback_texture);
+        }
+        vec4 diffuse;
+        vec4_set(&diffuse, material.material.diffuse[0], material.material.diffuse[1],
+                 material.material.diffuse[2], 1.0f);
+        vec4 ambient_color, specular_color, emissive_color;
+        vec4_set(&ambient_color, material.material.ambient[0], material.material.ambient[1], material.material.ambient[2], 1.0f);
+        vec4_set(&specular_color, material.material.specular[0], material.material.specular[1], material.material.specular[2], 1.0f);
+        vec4_set(&emissive_color, material.material.emissive[0], material.material.emissive[1], material.material.emissive[2], 1.0f);
+        gs_effect_set_vec4(data->param_ambient_color, &ambient_color);
+        gs_effect_set_vec4(data->param_specular_color, &specular_color);
+        gs_effect_set_vec4(data->param_emissive_color, &emissive_color);
+        gs_effect_set_texture(data->param_emissive_tex, material.emissive_texture ? material.emissive_texture : data->fallback_texture);
+        gs_effect_set_float(data->param_use_emissive_map, material.emissive_texture ? 1.0f : 0.0f);
+        gs_effect_set_texture(data->param_occlusion_tex,material.occlusion_texture?material.occlusion_texture:data->fallback_texture);
+        gs_effect_set_float(data->param_use_occlusion,material.occlusion_texture?1.0f:0.0f);
+        gs_effect_set_float(data->param_occlusion_strength,material.material.occlusion_strength);
+        gs_effect_set_texture(data->param_lightmap_tex,material.lightmap_texture?material.lightmap_texture:data->fallback_texture);
+        gs_effect_set_float(data->param_use_lightmap,frame_lightmaps&&material.lightmap_texture?1.0f:0.0f);
+        gs_effect_set_float(data->param_lightmap_intensity,frame_lightmap_intensity);
+        vec4 lm_scale,lm_add;
+        vec4_set(&lm_scale,material.lightmap.scale[0],material.lightmap.scale[1],material.lightmap.scale[2],material.lightmap.scale[3]);
+        vec4_set(&lm_add,material.lightmap.add[0],material.lightmap.add[1],material.lightmap.add[2],material.lightmap.add[3]);
+        gs_effect_set_vec4(data->param_lightmap_scale,&lm_scale);
+        gs_effect_set_vec4(data->param_lightmap_add,&lm_add);
+        gs_effect_set_float(data->param_gltf_alpha_mode, static_cast<float>(material.material.gltf_alpha_mode));
+        gs_effect_set_float(data->param_alpha_cutoff, material.material.alpha_cutoff);
+        gs_set_cull_mode(material.material.double_sided ? GS_NEITHER : GS_BACK);
+        gs_effect_set_float(data->param_shininess, material.material.shininess);
+        gs_effect_set_float(data->param_optical_density, material.material.optical_density);
+        gs_effect_set_float(data->param_illumination_model, static_cast<float>(material.material.illumination_model));
+        gs_effect_set_float(data->param_has_ambient, material.material.has_ambient ? 1.0f : 0.0f);
+        gs_effect_set_float(data->param_has_specular, material.material.has_specular ? 1.0f : 0.0f);
+        gs_effect_set_float(data->param_has_emissive, material.material.has_emissive ? 1.0f : 0.0f);
+        gs_effect_set_float(data->param_has_shininess, material.material.has_shininess ? 1.0f : 0.0f);
+        gs_effect_set_float(data->param_has_optical_density, material.material.has_optical_density ? 1.0f : 0.0f);
+        gs_effect_set_float(data->param_has_roughness, material.material.has_roughness ? 1.0f : 0.0f);
+        gs_effect_set_vec4(data->param_diffuse_color, &diffuse);
+        gs_effect_set_float(data->param_opacity, material.material.opacity);
+        gs_effect_set_float(data->param_use_texture, material.texture ? 1.0f : 0.0f);
+        gs_effect_set_texture(data->param_diffuse_tex,
+                              material.texture ? material.texture : data->fallback_texture);
+        gs_effect_set_float(data->param_use_normal_map, material.normal_texture ? 1.0f : 0.0f);
+        gs_effect_set_texture(data->param_normal_tex, material.normal_texture ? material.normal_texture : data->fallback_texture);
+        gs_effect_set_float(data->param_metallic, material.material.metallic);
+        gs_effect_set_float(data->param_roughness, material.material.roughness);
+        gs_effect_set_float(data->param_use_metallic_map, material.metallic_texture ? 1.0f : 0.0f);
+        gs_effect_set_float(data->param_use_roughness_map, material.roughness_texture ? 1.0f : 0.0f);
+        if (!data->shader_materials_logged) {
+            
+        }
+        gs_effect_set_texture(data->param_metallic_tex,
+                              material.metallic_texture ? material.metallic_texture : data->fallback_texture);
+        gs_effect_set_texture(data->param_roughness_tex,
+                              material.roughness_texture ? material.roughness_texture : data->fallback_texture);
+        while (gs_effect_loop(data->effect, "Custom1")) {
+            gs_load_vertexbuffer(material.vertex_buffer);
+            gs_draw(GS_TRIS, 0, material.vertex_count);
+            model_pass = true;
+        }
+    }
+    return model_pass;
+}
+
+void update_reflection_probe(ModelSource *data,float radians,bool frame_lightmaps,float intensity,
+                             std::chrono::steady_clock::time_point now)
+{
+    if(!frame_lightmaps||data->studio_reflection_intensity<=0.0f||
+       !std::any_of(data->render_materials.begin(),data->render_materials.end(),
+                    [](const auto &m){return m.lightmap_texture!=nullptr;})) return;
+    std::array<float,3> center{{data->position[0],-data->position[1],data->position[2]}};
+    if(data->navigation_mode==1) {
+        for(size_t i=0;i<3;++i)
+            center[i]=static_cast<float>(data->walk.position[i]*walk_camera::world_scale);
+    }
+    const auto q=normalize_quaternion(data->orientation);
+    const std::array<float,14> state{{center[0],center[1],center[2],data->scale[0],data->scale[1],data->scale[2],
+        data->position[0],data->position[1],data->position[2],static_cast<float>(q.w),static_cast<float>(q.x),
+        static_cast<float>(q.y),static_cast<float>(q.z),intensity}};
+    bool dirty=!data->reflection_probe_valid;
+    if(data->reflection_probe_valid) {
+        float motion=0;
+        for(size_t i=0;i<3;++i) {
+            const float d=state[i]-data->reflection_probe_state[i];motion+=d*d;
+        }
+        dirty=motion>64.0f;
+        for(size_t i=3;i<state.size();++i)
+            dirty=dirty||std::abs(state[i]-data->reflection_probe_state[i])>0.001f;
+    }
+    if(!dirty) return;
+    // At most one 6-face capture per 750 ms, only when position, model
+    // transform, or baked exposure changes. No captures on pure look/orbit.
+    if(data->reflection_probe_attempted &&
+       now-data->reflection_probe_time<std::chrono::milliseconds(750)) return;
+    data->reflection_probe_attempted=true;
+    data->reflection_probe_time=now;
+    if(!data->reflection_probe_target)
+        data->reflection_probe_target=gs_texrender_create(GS_RGBA,GS_Z24_S8);
+    if(!data->reflection_probe_target) return;
+    gs_texrender_reset(data->reflection_probe_target);
+    constexpr int face=256;
+    if(!gs_texrender_begin(data->reflection_probe_target,face*3,face*2)) return;
+    data->reflection_probe_valid=false;
+    const auto old_cull=gs_get_cull_mode();
+    gs_blend_state_push();
+    gs_enable_blending(false);
+    gs_enable_depth_test(true);
+    gs_depth_function(GS_GREATER);
+    vec4 clear;
+    vec4_zero(&clear);
+    gs_clear(GS_CLEAR_COLOR|GS_CLEAR_DEPTH,&clear,0.0f,0);
+    constexpr float halfpi=1.5707963267948966f;
+    const float yaws[6]={0.0f,halfpi,2.0f*halfpi,-halfpi,0.0f,0.0f};
+    const float pitches[6]={0.0f,0.0f,0.0f,0.0f,-halfpi,halfpi};
+    bool complete=true;
+    for(int i=0;i<6;++i) {
+        gs_set_viewport((i%3)*face,(i/3)*face,face,face);
+        ProbeFace camera{center,yaws[i],pitches[i]};
+        if(!draw_model_materials(data,radians,false,true,intensity,&camera)) complete=false;
+    }
+    gs_blend_state_pop();
+    gs_set_cull_mode(old_cull);
+    gs_texrender_end(data->reflection_probe_target);
+    data->reflection_probe_valid=complete&&gs_texrender_get_texture(data->reflection_probe_target)!=nullptr;
+    data->reflection_probe_state=state;
+    if(data->reflection_probe_valid)
+        blog(LOG_INFO,"[3D Model][Reflection] Scene probe 6x256 captured (opaque geometry and baked light), position=(%.2f %.2f %.2f)",center[0],center[1],center[2]);
+    else
+        blog(LOG_WARNING,"[3D Model][Reflection] Scene probe unavailable; using studio fallback");
+}
+
 void source_render(void *opaque, gs_effect_t *)
 {
     auto *data = static_cast<ModelSource *>(opaque);
@@ -4531,6 +4717,10 @@ void source_render(void *opaque, gs_effect_t *)
         data->caller_state_logged = true;
     }
 
+    const bool frame_force_lighting = data->force_lighting.load(std::memory_order_relaxed);
+    const bool frame_lightmaps=data->use_unreal_lightmaps.load(std::memory_order_relaxed);
+    const float frame_lightmap_intensity=data->unreal_lightmap_intensity.load(std::memory_order_relaxed);
+    update_reflection_probe(data,0.01745329251994329577f,frame_lightmaps,frame_lightmap_intensity,now);
     gs_texrender_reset(data->target);
     if (!gs_texrender_begin(data->target, data->width, data->height)) {
         if (!data->texrender_failure_logged) {
@@ -4582,9 +4772,6 @@ void source_render(void *opaque, gs_effect_t *)
         log_lighting_normal_diagnostics(data);
     }
 
-    const bool frame_force_lighting = data->force_lighting.load(std::memory_order_relaxed);
-    const bool frame_lightmaps=data->use_unreal_lightmaps.load(std::memory_order_relaxed);
-    const float frame_lightmap_intensity=data->unreal_lightmap_intensity.load(std::memory_order_relaxed);
     // Log the first effective state, then only settled changes after sliders stop.
     // Frequent camera changes and ordinary video frames produce no LM log spam.
     const std::array<float,8> lm_state{{frame_lightmaps?1.0f:0.0f,frame_force_lighting?1.0f:0.0f,
@@ -4610,70 +4797,7 @@ void source_render(void *opaque, gs_effect_t *)
         data->lm_diag_seen=true;
         data->lm_diag_pending=false;
     }
-    bool model_pass = false;
-    for (const auto &material : data->render_materials) {
-        // OBS clears effect parameter values at technique end; rebind the
-        // shared model state before each material technique.
-        bind_shared_model_uniforms(data, radians, frame_force_lighting);
-        vec4 diffuse;
-        vec4_set(&diffuse, material.material.diffuse[0], material.material.diffuse[1],
-                 material.material.diffuse[2], 1.0f);
-        vec4 ambient_color, specular_color, emissive_color;
-        vec4_set(&ambient_color, material.material.ambient[0], material.material.ambient[1], material.material.ambient[2], 1.0f);
-        vec4_set(&specular_color, material.material.specular[0], material.material.specular[1], material.material.specular[2], 1.0f);
-        vec4_set(&emissive_color, material.material.emissive[0], material.material.emissive[1], material.material.emissive[2], 1.0f);
-        gs_effect_set_vec4(data->param_ambient_color, &ambient_color);
-        gs_effect_set_vec4(data->param_specular_color, &specular_color);
-        gs_effect_set_vec4(data->param_emissive_color, &emissive_color);
-        gs_effect_set_texture(data->param_emissive_tex, material.emissive_texture ? material.emissive_texture : data->fallback_texture);
-        gs_effect_set_float(data->param_use_emissive_map, material.emissive_texture ? 1.0f : 0.0f);
-        gs_effect_set_texture(data->param_occlusion_tex,material.occlusion_texture?material.occlusion_texture:data->fallback_texture);
-        gs_effect_set_float(data->param_use_occlusion,material.occlusion_texture?1.0f:0.0f);
-        gs_effect_set_float(data->param_occlusion_strength,material.material.occlusion_strength);
-        gs_effect_set_texture(data->param_lightmap_tex,material.lightmap_texture?material.lightmap_texture:data->fallback_texture);
-        gs_effect_set_float(data->param_use_lightmap,frame_lightmaps&&material.lightmap_texture?1.0f:0.0f);
-        gs_effect_set_float(data->param_lightmap_intensity,frame_lightmap_intensity);
-        vec4 lm_scale,lm_add;
-        vec4_set(&lm_scale,material.lightmap.scale[0],material.lightmap.scale[1],material.lightmap.scale[2],material.lightmap.scale[3]);
-        vec4_set(&lm_add,material.lightmap.add[0],material.lightmap.add[1],material.lightmap.add[2],material.lightmap.add[3]);
-        gs_effect_set_vec4(data->param_lightmap_scale,&lm_scale);
-        gs_effect_set_vec4(data->param_lightmap_add,&lm_add);
-        gs_effect_set_float(data->param_gltf_alpha_mode, static_cast<float>(material.material.gltf_alpha_mode));
-        gs_effect_set_float(data->param_alpha_cutoff, material.material.alpha_cutoff);
-        gs_set_cull_mode(material.material.double_sided ? GS_NEITHER : GS_BACK);
-        gs_effect_set_float(data->param_shininess, material.material.shininess);
-        gs_effect_set_float(data->param_optical_density, material.material.optical_density);
-        gs_effect_set_float(data->param_illumination_model, static_cast<float>(material.material.illumination_model));
-        gs_effect_set_float(data->param_has_ambient, material.material.has_ambient ? 1.0f : 0.0f);
-        gs_effect_set_float(data->param_has_specular, material.material.has_specular ? 1.0f : 0.0f);
-        gs_effect_set_float(data->param_has_emissive, material.material.has_emissive ? 1.0f : 0.0f);
-        gs_effect_set_float(data->param_has_shininess, material.material.has_shininess ? 1.0f : 0.0f);
-        gs_effect_set_float(data->param_has_optical_density, material.material.has_optical_density ? 1.0f : 0.0f);
-        gs_effect_set_float(data->param_has_roughness, material.material.has_roughness ? 1.0f : 0.0f);
-        gs_effect_set_vec4(data->param_diffuse_color, &diffuse);
-        gs_effect_set_float(data->param_opacity, material.material.opacity);
-        gs_effect_set_float(data->param_use_texture, material.texture ? 1.0f : 0.0f);
-        gs_effect_set_texture(data->param_diffuse_tex,
-                              material.texture ? material.texture : data->fallback_texture);
-        gs_effect_set_float(data->param_use_normal_map, material.normal_texture ? 1.0f : 0.0f);
-        gs_effect_set_texture(data->param_normal_tex, material.normal_texture ? material.normal_texture : data->fallback_texture);
-        gs_effect_set_float(data->param_metallic, material.material.metallic);
-        gs_effect_set_float(data->param_roughness, material.material.roughness);
-        gs_effect_set_float(data->param_use_metallic_map, material.metallic_texture ? 1.0f : 0.0f);
-        gs_effect_set_float(data->param_use_roughness_map, material.roughness_texture ? 1.0f : 0.0f);
-        if (!data->shader_materials_logged) {
-            
-        }
-        gs_effect_set_texture(data->param_metallic_tex,
-                              material.metallic_texture ? material.metallic_texture : data->fallback_texture);
-        gs_effect_set_texture(data->param_roughness_tex,
-                              material.roughness_texture ? material.roughness_texture : data->fallback_texture);
-        while (gs_effect_loop(data->effect, "Custom1")) {
-            gs_load_vertexbuffer(material.vertex_buffer);
-            gs_draw(GS_TRIS, 0, material.vertex_count);
-            model_pass = true;
-        }
-    }
+    const bool model_pass=draw_model_materials(data,radians,frame_force_lighting,frame_lightmaps,frame_lightmap_intensity);
     gs_set_cull_mode(GS_BACK);
     // Draw distant centres first for overlapping translucent scene textures.
     // The existing per-pixel depth test still determines desk/model occlusion.
@@ -5135,7 +5259,8 @@ obs_properties_t *source_properties(void *opaque)
     obs_properties_add_float_slider(lighting, "light_elevation", "Elevation (°)", -90.0, 90.0, 0.1);
     obs_properties_add_float_slider(lighting, "ambient_intensity", "Ambient Intensity", 0.0, 3.0, 0.01);
     obs_properties_add_float_slider(lighting, "specular_intensity", "Specular Intensity", 0.0, 20.0, 0.01);
-    obs_properties_add_float_slider(lighting, "studio_reflection_intensity", "Studio Reflection Intensity", 0.0, 10.0, 0.01);
+    auto *studio_reflection=obs_properties_add_float_slider(lighting, "studio_reflection_intensity", "Studio Reflection Intensity", 0.0, 10.0, 0.01);
+    obs_property_set_long_description(studio_reflection,"For baked GLB: reflection probe captured from the model itself. Zero disables scene probe reflections. Other models retain the procedural studio lighting.");
     obs_properties_add_float_slider(lighting, "environment_intensity", "Environment Map Intensity", 0.0, 10.0, 0.01);
     obs_properties_add_group(props, "lighting_section", "Lighting & Environment", OBS_GROUP_NORMAL, lighting);
 

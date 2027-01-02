@@ -58,6 +58,9 @@ uniform texture2d environment_tex;
 uniform float environment_intensity;
 uniform float studio_reflection_intensity;
 uniform float use_environment;
+uniform texture2d reflection_probe_tex;
+uniform float use_reflection_probe;
+uniform float probe_capture;
 uniform texture2d diffuse_tex;
 uniform texture2d emissive_tex;
 uniform texture2d lightmap_tex;
@@ -421,6 +424,97 @@ float3 BakedShoulder(float3 rgb)
     return rgb*(mapped/max(peak,0.0001));
 }
 
+// Undo the exact camera transforms used by VSModel. The probe stays
+// stationary in scene space when either camera rotates.
+float3 ViewToWorldDirection(float3 d)
+{
+    if(walk_mode>0.5) {
+        float s=sin(walk_pitch), c=cos(walk_pitch);
+        d=float3(d.x,d.y*c-d.z*s,d.y*s+d.z*c);
+        s=sin(walk_yaw); c=cos(walk_yaw);
+        return float3(d.x*c+d.z*s,d.y,-d.x*s+d.z*c);
+    }
+    float s=sin(camera_tilt),c=cos(camera_tilt);
+    d=float3(d.x,d.y*c+d.z*s,-d.y*s+d.z*c);
+    s=sin(camera_orbit_x);c=cos(camera_orbit_x);
+    d=float3(d.x,d.y*c+d.z*s,-d.y*s+d.z*c);
+    s=sin(camera_orbit_y);c=cos(camera_orbit_y);
+    return float3(d.x*c-d.z*s,d.y,d.x*s+d.z*c);
+}
+
+float3 BakedViewVector(ModelOutput v)
+{
+    float3 p=v.view_pos/v.uv_projective.z;
+    // The true Walk camera looks along +Z from its origin. Orbit uses a
+    // virtual camera at -focalLength instead; neither is orthographic.
+    if(walk_mode<0.5)
+        p.z+=height*0.5/max(tan(camera_fov*0.00872664625997),0.0001);
+    return -normalize(p);
+}
+
+// Cached 3x2 atlas: +Z, +X, -Z, -X, +Y, -Y. The face transform
+// exactly matches the six Walk cameras. Clamp inside face to avoid bleed.
+float2 ProbeUV(float3 d)
+{
+    float3 a=abs(d);
+    float3 q;
+    float2 tile;
+    if(a.z>=a.x && a.z>=a.y) {
+        if(d.z>=0.0) {q=d;tile=float2(0.0,0.0);}
+        else {q=float3(-d.x,d.y,-d.z);tile=float2(2.0,0.0);}
+    } else if(a.x>=a.y) {
+        if(d.x>=0.0) {q=float3(-d.z,d.y,d.x);tile=float2(1.0,0.0);}
+        else {q=float3(d.z,d.y,-d.x);tile=float2(0.0,1.0);}
+    } else {
+        if(d.y>=0.0) {q=float3(d.x,-d.z,d.y);tile=float2(1.0,1.0);}
+        else {q=float3(d.x,d.z,-d.y);tile=float2(2.0,1.0);}
+    }
+    float2 uv=0.5+0.5*q.xy/max(q.z,0.00001);
+    uv=clamp(uv,0.001953125,0.998046875);
+    return (tile+uv)/float2(3.0,2.0);
+}
+
+float3 ProbeRadiance(float3 d)
+{
+    return SRGBToLinear(reflection_probe_tex.Sample(textureSampler,ProbeUV(d)).rgb);
+}
+
+float3 FilteredProbe(float3 R,float rough)
+{
+    R=normalize(R);
+    float3 axis=abs(R.y)<0.95 ? float3(0.0,1.0,0.0) : float3(1.0,0.0,0.0);
+    float3 T=normalize(cross(axis,R));
+    float3 B=cross(R,T);
+    float r=rough*rough*0.95;
+    float3 sum=ProbeRadiance(R)*4.0;
+    sum+=ProbeRadiance(normalize(R+T*r));
+    sum+=ProbeRadiance(normalize(R-T*r));
+    sum+=ProbeRadiance(normalize(R+B*r));
+    sum+=ProbeRadiance(normalize(R-B*r));
+    return sum/8.0;
+}
+
+// A scalar diffuse lightmap cannot reproduce UE4's missing directional
+// coefficients. Recover a bounded local incident-direction proxy only where
+// irradiance actually changes across the surface. Flat maps preserve NdotN.
+float BakedNormalDetail(float3 N,float3 originalN,float3 p,float3 irradiance)
+{
+    float l=dot(irradiance,float3(0.2126,0.7152,0.0722));
+    float e=log2(max(l,0.001));
+    float3 dx=ddx(p),dy=ddy(p);
+    float3 gx=cross(dy,originalN),gy=cross(originalN,dx);
+    float denom=dot(dx,gx);
+    float3 gradient=float3(0.0,0.0,0.0);
+    if(abs(denom)>0.0000001)
+        gradient=(gx*ddx(e)+gy*ddy(e))/denom;
+    gradient-=originalN*dot(gradient,originalN);
+    float mag=length(gradient);
+    float3 incident=originalN;
+    if(mag>0.00001)
+        incident=normalize(originalN+gradient/mag*min(mag*8.0,0.85));
+    return clamp(max(dot(N,incident),0.0)/max(dot(originalN,incident),0.25),0.30,1.65);
+}
+
 float4 PSModel(ModelOutput v) : TARGET {
     float2 uv = v.uv_projective.xy / v.uv_projective.z;
     float4 base_sample = float4(1.0,1.0,1.0,1.0);
@@ -524,28 +618,42 @@ float4 PSModel(ModelOutput v) : TARGET {
     if(use_lightmap>0.5) {
         float2 lmUV=v.lightmap_projective.xy/v.lightmap_projective.z;
         float3 irradiance=UnrealBakedIrradiance(lmUV)*max(lightmap_intensity,0.0);
-        // The UE4.26 export contains only coefficient-set 0. Keep the
-        // measured diffuse irradiance and use a bounded normal-detail
-        // approximation rather than inventing the missing SH coefficients.
         float ao=1.0;
         if(use_occlusion>0.5)
             ao=lerp(1.0,occlusion_tex.Sample(materialSampler,uv).r,saturate(occlusion_strength));
-        float normalDetail=lerp(0.60,1.0,saturate(dot(N,geometricN)));
+        float3 eye=BakedViewVector(v);
+        float3 surfaceN=geometricN;
+        if(dot(surfaceN,eye)<0.0) {surfaceN=-surfaceN;N=-N;}
+        float normalDetail=BakedNormalDetail(N,surfaceN,v.view_pos/v.uv_projective.z,irradiance);
         float3 baked=base_linear*(1.0-metal)*irradiance*ao*normalDetail;
-        // Pure metal has no diffuse lobe. The camera-attached studio rig is
-        // only an approximation; bound its energy by local baked light.
-        // An explicitly supplied environment map remains independent.
+        // The reflection pass captures only diffuse/emissive scene energy.
+        // No recursive probe sampling or studio highlight in the capture.
+        if(probe_capture>0.5) {
+            float3 proxy=base_linear*(1.0-0.65*metal)*irradiance*ao*normalDetail+emission_linear;
+            return float4(LinearToSRGB(BakedShoulder(proxy)),out_alpha);
+        }
         float3 reflection=float3(0.0,0.0,0.0);
         if(specularEnabled) {
-            float3 R=reflect(-V,N);
+            float3 R=normalize(ViewToWorldDirection(reflect(-eye,N)));
             float localEnergy=saturate(dot(irradiance,float3(0.2126,0.7152,0.0722)));
-            float3 studio=SampleStudioEnvironment(R,rough)*max(studio_reflection_intensity,0.0)*localEnergy*0.35;
+            // A real captured scene atlas replaces the synthetic studio.
+            // Keep the old control and a bounded synthetic fallback.
+            float3 studio=SampleStudioEnvironment(R,rough)*localEnergy*0.35;
+            if(use_reflection_probe>0.5)
+                studio=FilteredProbe(R,rough);
+            studio*=max(studio_reflection_intensity,0.0);
             float3 mapLight=float3(0.0,0.0,0.0);
             if(use_environment>0.5)
                 mapLight=SRGBToLinear(SampleEnvironment(R,rough))*max(environment_intensity,0.0);
             float3 bakedF0=lerp(float3(dielectricF0,dielectricF0,dielectricF0),base_linear,metal);
-            float3 bakedF=FresnelSchlick(NdotV,bakedF0);
+            float ndv=max(saturate(dot(N,eye)),0.001);
+            // Rough surfaces have less grazing reflection; smooth glass
+            // and chrome preserve view-dependent Fresnel.
+            float3 grazing=float3(1.0-rough,1.0-rough,1.0-rough);
+            float3 bakedF=bakedF0+(max(grazing,bakedF0)-bakedF0)*pow(1.0-ndv,5.0);
             reflection=(studio+mapLight)*bakedF*legacySpecularTint*max(specular_intensity,0.0)*ao;
+            if(gltf_alpha_mode>2.5 && metal<0.1 && rough<0.35 && use_reflection_probe>0.5)
+                out_alpha=saturate(out_alpha+(1.0-out_alpha)*saturate(max(bakedF.r,max(bakedF.g,bakedF.b)))*0.65);
         }
         float3 hdr=baked+reflection+emission_linear;
         return float4(LinearToSRGB(BakedShoulder(hdr)),out_alpha);
