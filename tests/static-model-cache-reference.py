@@ -59,7 +59,7 @@ assert "data->model_cache_revision.fetch_add(1,std::memory_order_release)" in pl
 assert "data->model_cache_probe_generation==data->reflection_probe_generation" in plugin
 assert "data->model_cache_built_revision==revision" in plugin
 assert "data->model_cache_depth_range==depth_range && data->snapshot_valid.load()" in plugin
-assert "cache_requested=!continuousMode&&liveScene&&!model_animated" in plugin
+assert "cache_requested=!continuousMode&&liveScene&&!model_animated&&!motion_active" in plugin
 assert "if(!use_cached_model)\n        model_pass=draw_model_materials" in plugin
 assert "gs_effect_set_texture(data->param_cached_model_depth_tex,cached_depth?cached_depth:data->fallback_texture)" in plugin
 assert "model_cache_failed=true" in plugin
@@ -67,3 +67,25 @@ assert "gs_draw_sprite(tex,0,data->width,data->height)" in plugin
 assert "model_cache_reuses%300==0" in plugin
 assert "frame_scenes.emplace(name, render_selected_scene(data, name))" in plugin
 print("Static cache revision, depth/alpha coverage, reversed depth and live plane contracts passed")
+
+# Revision/animation gate: do not spend a second geometry pass or six probe
+# passes on interactive input, but ensure the first settled frame refreshes.
+def gate(events, initial_revision=1):
+    previous=initial_revision; last=None; active=False; out=[]
+    for ms,rev,animated in events:
+        if rev!=previous or animated: last=ms
+        previous=rev
+        moving=animated or (last is not None and ms-last<200)
+        settled=active and not moving
+        out.append((moving,settled,not moving))
+        active=moving
+    return out
+assert gate([(0,1,False),(33,2,False),(66,3,False),(250,3,False),(266,3,False),(300,3,False)]) == [(False,False,True),(True,False,False),(True,False,False),(True,False,False),(False,True,True),(False,False,True)]
+assert gate([(0,1,True),(33,1,True),(66,1,False),(233,1,False)]) == [(True,False,False),(True,False,False),(True,False,False),(False,True,True)]
+assert "now-data->motion_last_change<std::chrono::milliseconds(200)" in plugin
+assert "if(revision_changed||model_animated) data->motion_last_change=now" in plugin
+assert "if(!motion_active)\n        update_reflection_probe" in plugin
+assert "motion_active || settled_after_motion ||" in plugin
+assert "!settled_after_motion && data->reflection_probe_attempted" in plugin
+assert "if (liveScene || motion_active)" in plugin
+print("Interactive motion gate and one-time settled refresh contracts passed")

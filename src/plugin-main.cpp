@@ -366,6 +366,11 @@ struct ModelSource {
     uint64_t model_cache_built_revision = 0;
     uint64_t reflection_probe_generation = 0, model_cache_probe_generation = 0;
     uint64_t model_cache_reuses = 0;
+    // Graphics-thread motion gate: model/probe rebuilds are deferred while input is active.
+    uint64_t motion_observed_revision = 0;
+    bool motion_render_active = false;
+    uint64_t motion_render_frames = 0;
+    std::chrono::steady_clock::time_point motion_last_change{}, motion_begin{};
     // Graphics-thread-owned targets, allocated once per distinct live scene.
     std::unordered_map<std::string, gs_texrender_t *> scene_targets;
     gs_vertbuffer_t *scene_plane_vertices = nullptr;
@@ -4590,7 +4595,7 @@ bool prefilter_reflection_probe(ModelSource *data)
 }
 
 void update_reflection_probe(ModelSource *data,float radians,bool frame_lightmaps,float intensity,
-                             std::chrono::steady_clock::time_point now)
+                             std::chrono::steady_clock::time_point now, bool settled_after_motion)
 {
     if(!frame_lightmaps||data->studio_reflection_intensity<=0.0f||
        !std::any_of(data->render_materials.begin(),data->render_materials.end(),
@@ -4617,7 +4622,7 @@ void update_reflection_probe(ModelSource *data,float radians,bool frame_lightmap
     if(!dirty) return;
     // At most one 6-face capture per 750 ms, only when position, model
     // transform, or baked exposure changes. No captures on pure look/orbit.
-    if(data->reflection_probe_attempted &&
+    if(!settled_after_motion && data->reflection_probe_attempted &&
        now-data->reflection_probe_time<std::chrono::milliseconds(750)) return;
     data->reflection_probe_attempted=true;
     data->reflection_probe_time=now;
@@ -4820,12 +4825,35 @@ void source_render(void *opaque, gs_effect_t *)
         [](const scene_planes::Plane &p) { return !p.active(); }), planes.end());
     const bool liveScene = !planes.empty();
     const bool model_animated=data->autorotate_enabled[0].load()||data->autorotate_enabled[1].load()||data->autorotate_enabled[2].load()||data->view_transition_active;
+    // The revision also covers mouse drags, WASD/QE, sliders and undo.  Flights
+    // and autorotation may change the pose without a settings update.
+    const uint64_t motion_revision=data->model_cache_revision.load(std::memory_order_acquire);
+    const bool revision_changed=data->motion_observed_revision!=0 &&
+        data->motion_observed_revision!=motion_revision;
+    data->motion_observed_revision=motion_revision;
+    if(revision_changed||model_animated) data->motion_last_change=now;
+    const bool motion_active=model_animated||
+        (data->motion_last_change.time_since_epoch().count()!=0 &&
+         now-data->motion_last_change<std::chrono::milliseconds(200));
+    const bool settled_after_motion=data->motion_render_active&&!motion_active;
+    if(motion_active&&!data->motion_render_active) {
+        data->motion_render_frames=0;
+        data->motion_begin=now;
+        blog(LOG_INFO,"[3D Model][Motion] Interactive rendering: single model pass; cache/probe refresh deferred");
+    }
+    if(settled_after_motion) {
+        const double seconds=std::chrono::duration<double>(now-data->motion_begin).count();
+        blog(LOG_INFO,"[3D Model][Motion] Settled after %.2fs; %llu interactive render calls; rebuilding full-quality cache/probe if dirty",
+             seconds,static_cast<unsigned long long>(data->motion_render_frames));
+    }
+    data->motion_render_active=motion_active;
+    if(motion_active) ++data->motion_render_frames;
     std::unordered_set<std::string> wanted;
     for (const auto &plane : planes) {
         if (!plane.name.empty() && plane.debug_mode != 2) wanted.insert(plane.name);
     }
     prune_scene_captures(data, wanted);
-    const bool refreshSnapshot = !data->snapshot_valid.load() || continuousMode || liveScene || model_animated ||
+    const bool refreshSnapshot = !data->snapshot_valid.load() || continuousMode || liveScene || model_animated || motion_active || settled_after_motion ||
         (editorOpen && (data->last_snapshot_time.time_since_epoch().count() == 0 ||
          now - data->last_snapshot_time >= snapshotInterval));
     if (!refreshSnapshot) {
@@ -4911,7 +4939,8 @@ void source_render(void *opaque, gs_effect_t *)
     const bool frame_force_lighting = data->force_lighting.load(std::memory_order_relaxed);
     const bool frame_lightmaps=data->use_unreal_lightmaps.load(std::memory_order_relaxed);
     const float frame_lightmap_intensity=data->unreal_lightmap_intensity.load(std::memory_order_relaxed);
-    update_reflection_probe(data,0.01745329251994329577f,frame_lightmaps,frame_lightmap_intensity,now);
+    if(!motion_active)
+        update_reflection_probe(data,0.01745329251994329577f,frame_lightmaps,frame_lightmap_intensity,now,settled_after_motion);
     scene_depth::Bounds depth_bounds;
     depth_bounds.minimum = {{data->model_bounds_min[0], data->model_bounds_min[1], data->model_bounds_min[2]}};
     depth_bounds.maximum = {{data->model_bounds_max[0], data->model_bounds_max[1], data->model_bounds_max[2]}};
@@ -4933,7 +4962,7 @@ void source_render(void *opaque, gs_effect_t *)
     const float depth_range = static_cast<float>(max_depth);
     // Only the static snapshot + live-plane case opts in. Camera flights,
     // autorotation and Continuous Rendering retain the original renderer.
-    const bool cache_requested=!continuousMode&&liveScene&&!model_animated;
+    const bool cache_requested=!continuousMode&&liveScene&&!model_animated&&!motion_active;
     const float radians = 0.01745329251994329577f;
     bool use_cached_model=false;
     if(cache_requested)
@@ -4966,7 +4995,7 @@ void source_render(void *opaque, gs_effect_t *)
     gs_depth_function(GS_GREATER);
     gs_set_cull_mode(GS_BACK);
 
-    if (!data->lighting_diagnostics_logged) {
+    if (!motion_active && !data->lighting_diagnostics_logged) {
         
         log_lighting_normal_diagnostics(data);
     }
@@ -5142,7 +5171,7 @@ void source_render(void *opaque, gs_effect_t *)
     // The live-scene path intentionally has no staging/readback. Its target
     // remains GPU-only; the existing one-shot diagnostic remains available
     // for ordinary model-only rendering.
-    if (liveScene)
+    if (liveScene || motion_active)
         data->target_readback_logged = true;
     if (!data->target_readback_logged) {
         if (!data->readback ||
