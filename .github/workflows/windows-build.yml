@@ -2,7 +2,7 @@ name: 3D Model - Windows x64 (OBS 28.1.2)
 
 on:
   push:
-    branches: [studio-v0.3.0-test, feature/unreal-lightmaps]
+    branches: [studio-v0.3.0-test]
   workflow_dispatch:
 
 permissions:
@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   build:
-    if: github.ref == 'refs/heads/studio-v0.3.0-test' || github.ref == 'refs/heads/feature/unreal-lightmaps'
+    if: github.ref == 'refs/heads/studio-v0.3.0-test'
     runs-on: windows-2022
-    timeout-minutes: 120
+    timeout-minutes: 30
     steps:
       - name: Checkout plugin
         uses: actions/checkout@v5
@@ -26,35 +26,17 @@ jobs:
         run: |
           "PLUGIN_BUILD_VERSION=0.4.11" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
-      # Cache the complete OBS 28.1.2 source checkout, including its
-      # pinned recursive submodules. The key is stable for this immutable tag.
-      - name: Restore OBS source checkout cache
+      # Reuse the exact existing OBS 28.1.2 SDK. Never download or rebuild
+      # OBS itself during a plugin iteration: fail immediately on cache miss.
+      - name: Restore OBS source checkout cache (required)
         id: obs-source-cache
         uses: actions/cache/restore@v5
         with:
           path: obs-sdk
           key: obs28-source-28.1.2-windows-2022-v1
+          fail-on-cache-miss: true
 
-      - name: Checkout OBS Studio 28.1.2
-        if: steps.obs-source-cache.outputs.cache-hit != 'true'
-        uses: actions/checkout@v5
-        with:
-          repository: obsproject/obs-studio
-          ref: 28.1.2
-          path: obs-sdk
-          submodules: recursive
-
-      - name: Save OBS source cache immediately
-        if: steps.obs-source-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: obs-sdk
-          key: obs28-source-28.1.2-windows-2022-v1
-
-      # Keep the expensive OBS build tree and downloaded/prepared dependencies
-      # between runs. The runner workspace path is stable on GitHub-hosted
-      # Windows runners, so the restored CMake build tree remains reusable.
-      - name: Restore OBS build and dependency cache
+      - name: Restore compiled OBS SDK and dependencies (required)
         id: obs-cache
         uses: actions/cache/restore@v5
         with:
@@ -62,33 +44,15 @@ jobs:
             obs-sdk/build64
             obs-build-dependencies
           key: obs28-windows-2022-msvc-v1
-          restore-keys: |
-            obs28-windows-2022-msvc-
+          fail-on-cache-miss: true
 
-      # The cache contains the complete build64 tree, including the installed
-      # obs.lib/obs.dll. Rebuilding the immutable OBS 28.1.2 SDK on every plugin
-      # iteration is unnecessary; build it only when no cache was restored.
-      - name: Build OBS 28 SDK
-        if: steps.obs-cache.outputs.cache-hit != 'true'
+      - name: Verify cached OBS SDK
         shell: pwsh
-        working-directory: obs-sdk
         run: |
-          $PSNativeCommandArgumentPassing = "Legacy"
-          # OBS 28.1.2 predates MSVC enum-conversion diagnostics C5286/C5287.
-          # Suppress these compatibility warnings so /WX does not break the SDK build.
-          $env:CFLAGS = "/wd5286 /wd5287"
-          $env:CXXFLAGS = "/wd5286 /wd5287"
-          ./CI/build-windows.ps1 -BuildArch x64 -BuildConfiguration Release
-          cmake --install build64 --config Release
-
-      - name: Save OBS SDK cache immediately
-        if: steps.obs-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v5
-        with:
-          path: |
-            obs-sdk/build64
-            obs-build-dependencies
-          key: obs28-windows-2022-msvc-v1
+          if ("${{ steps.obs-source-cache.outputs.cache-hit }}" -ne "true" -or "${{ steps.obs-cache.outputs.cache-hit }}" -ne "true") { throw "SDK cache missing. Stopping; no OBS SDK download or rebuild." }
+          if (!(Test-Path "obs-sdk/libobs/obs-module.h") -or !(Test-Path "obs-sdk/build64/config/obsconfig.h")) { throw "Incomplete SDK cache. Stopping." }
+          if (!(Test-Path "obs-sdk/build64/install/bin/64bit/obs.lib") -and !(Test-Path "obs-sdk/build64/libobs/Release/obs.lib")) { throw "Compiled obs.lib missing. Stopping." }
+          if (!(Test-Path "obs-build-dependencies/windows-deps-2022-08-02-x64/lib/cmake/Qt6/Qt6Config.cmake")) { throw "Cached Qt SDK missing. Stopping." }
 
       - name: Configure plugin
         shell: pwsh
