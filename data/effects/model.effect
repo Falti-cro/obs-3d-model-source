@@ -61,6 +61,7 @@ uniform float use_environment;
 uniform texture2d reflection_probe_tex;
 uniform float use_reflection_probe;
 uniform float probe_capture;
+uniform float probe_filter_roughness;
 uniform texture2d diffuse_tex;
 uniform texture2d emissive_tex;
 uniform texture2d lightmap_tex;
@@ -454,7 +455,7 @@ float3 BakedViewVector(ModelOutput v)
 
 // Cached 3x2 atlas: +Z, +X, -Z, -X, +Y, -Y. The face transform
 // exactly matches the six Walk cameras. Clamp inside face to avoid bleed.
-float2 ProbeUV(float3 d)
+float4 ProbeCoord(float3 d)
 {
     float3 a=abs(d);
     float3 q;
@@ -470,8 +471,13 @@ float2 ProbeUV(float3 d)
         else {q=float3(d.x,d.z,-d.y);tile=float2(2.0,1.0);}
     }
     float2 uv=0.5+0.5*q.xy/max(q.z,0.00001);
-    uv=clamp(uv,0.001953125,0.998046875);
-    return (tile+uv)/float2(3.0,2.0);
+    return float4(uv,tile);
+}
+
+float2 ProbeUV(float3 d)
+{
+    float4 c=ProbeCoord(d);
+    return (c.zw+clamp(c.xy,0.001953125,0.998046875))/float2(3.0,2.0);
 }
 
 float3 ProbeRadiance(float3 d)
@@ -479,19 +485,74 @@ float3 ProbeRadiance(float3 d)
     return SRGBToLinear(reflection_probe_tex.Sample(textureSampler,ProbeUV(d)).rgb);
 }
 
-float3 FilteredProbe(float3 R,float rough)
+// Inverse of ProbeCoord: direction at an output cubemap texel.
+float3 ProbeDirection(float2 atlasUV)
 {
-    R=normalize(R);
+    float2 g=atlasUV*float2(3.0,2.0);
+    float2 tile=floor(g);
+    float2 p=frac(g)*2.0-1.0;
+    float face=tile.x+tile.y*3.0;
+    if(face<0.5) return normalize(float3(p.x,p.y,1.0));
+    if(face<1.5) return normalize(float3(1.0,p.y,-p.x));
+    if(face<2.5) return normalize(float3(-p.x,p.y,-1.0));
+    if(face<3.5) return normalize(float3(-1.0,p.y,p.x));
+    if(face<4.5) return normalize(float3(p.x,1.0,-p.y));
+    return normalize(float3(p.x,-1.0,p.y));
+}
+
+// Deterministic GGX convolution is done at capture time, not per model
+// pixel. Average in linear space before packing into an sRGB 2D atlas.
+// Use a minimum angular footprint to suppress isolated probe texels.
+float4 PSProbeFilter(ScreenInput v) : TARGET
+{
+    float3 R=ProbeDirection(v.uv);
     float3 axis=abs(R.y)<0.95 ? float3(0.0,1.0,0.0) : float3(1.0,0.0,0.0);
     float3 T=normalize(cross(axis,R));
     float3 B=cross(R,T);
-    float r=rough*rough*0.95;
-    float3 sum=ProbeRadiance(R)*4.0;
-    sum+=ProbeRadiance(normalize(R+T*r));
-    sum+=ProbeRadiance(normalize(R-T*r));
-    sum+=ProbeRadiance(normalize(R+B*r));
-    sum+=ProbeRadiance(normalize(R-B*r));
-    return sum/8.0;
+    float alpha=max(probe_filter_roughness*probe_filter_roughness,0.045);
+    float a2=alpha*alpha;
+    float3 sum=float3(0.0,0.0,0.0);
+    float total=0.0;
+    for(int i=0;i<32;++i) {
+        float xi=(float(i)+0.5)/32.0;
+        float phi=float(i)*2.39996323;
+        float cosTheta=sqrt((1.0-xi)/(1.0+(a2-1.0)*xi));
+        float sinTheta=sqrt(max(0.0,1.0-cosTheta*cosTheta));
+        float3 H=normalize(T*(cos(phi)*sinTheta)+B*(sin(phi)*sinTheta)+R*cosTheta);
+        float3 L=reflect(-R,H);
+        float weight=max(dot(R,L),0.0);
+        sum+=ProbeRadiance(L)*weight;
+        total+=weight;
+    }
+    return float4(LinearToSRGB(sum/max(total,0.0001)),1.0);
+}
+
+// Five prefiltered levels in a 384x496 atlas. Every roughness level has
+// six separate faces, all filtered across directions rather than sampling
+// a neighbouring tile. Hardware bilinear interpolates inside each face.
+float3 FilteredProbeLevel(float4 coord,float level)
+{
+    float size=128.0;
+    float oy=0.0;
+    if(level>0.5) {size=64.0;oy=256.0;}
+    if(level>1.5) {size=32.0;oy=384.0;}
+    if(level>2.5) {size=16.0;oy=448.0;}
+    if(level>3.5) {size=8.0;oy=480.0;}
+    float2 facePixel=clamp(coord.xy*size,0.5,size-0.5);
+    float2 pixel=float2(coord.z*size,oy+coord.w*size)+facePixel;
+    return SRGBToLinear(reflection_probe_tex.Sample(textureSampler,pixel/float2(384.0,496.0)).rgb);
+}
+
+float3 FilteredProbe(float3 R,float rough)
+{
+    float level=0.0;
+    if(rough<0.35) level=saturate((rough-0.16)/0.19);
+    else if(rough<0.55) level=1.0+saturate((rough-0.35)/0.20);
+    else if(rough<0.75) level=2.0+saturate((rough-0.55)/0.20);
+    else level=3.0+saturate((rough-0.75)/0.25);
+    float4 coord=ProbeCoord(normalize(R));
+    float lo=floor(level);
+    return lerp(FilteredProbeLevel(coord,lo),FilteredProbeLevel(coord,min(lo+1.0,4.0)),frac(level));
 }
 
 // A scalar diffuse lightmap cannot reproduce UE4's missing directional
@@ -634,22 +695,31 @@ float4 PSModel(ModelOutput v) : TARGET {
         }
         float3 reflection=float3(0.0,0.0,0.0);
         if(specularEnabled) {
-            float3 R=normalize(ViewToWorldDirection(reflect(-eye,N)));
+            // Specular anti-aliasing: an unresolved normal/roughness texture
+            // widens the reflection lobe, and rough surfaces retain stable
+            // geometric orientation instead of sparkling at pixel frequency.
+            float3 nx=ddx(N),ny=ddy(N);
+            float variance=clamp(0.5*max(dot(nx,nx),dot(ny,ny)),0.0,0.5);
+            float roughFootprint=0.25*(abs(ddx(rough))+abs(ddy(rough)));
+            float filteredRough=clamp(sqrt(saturate(rough*rough+variance))+roughFootprint,0.16,1.0);
+            float stabilization=saturate(variance*2.0+max(filteredRough-0.25,0.0)*1.3);
+            float3 specN=normalize(lerp(N,surfaceN,stabilization));
+            float3 R=normalize(ViewToWorldDirection(reflect(-eye,specN)));
             float localEnergy=saturate(dot(irradiance,float3(0.2126,0.7152,0.0722)));
             // A real captured scene atlas replaces the synthetic studio.
             // Keep the old control and a bounded synthetic fallback.
-            float3 studio=SampleStudioEnvironment(R,rough)*localEnergy*0.35;
+            float3 studio=SampleStudioEnvironment(R,filteredRough)*localEnergy*0.35;
             if(use_reflection_probe>0.5)
-                studio=FilteredProbe(R,rough);
+                studio=FilteredProbe(R,filteredRough);
             studio*=max(studio_reflection_intensity,0.0);
             float3 mapLight=float3(0.0,0.0,0.0);
             if(use_environment>0.5)
-                mapLight=SRGBToLinear(SampleEnvironment(R,rough))*max(environment_intensity,0.0);
+                mapLight=SRGBToLinear(SampleEnvironment(R,filteredRough))*max(environment_intensity,0.0);
             float3 bakedF0=lerp(float3(dielectricF0,dielectricF0,dielectricF0),base_linear,metal);
-            float ndv=max(saturate(dot(N,eye)),0.001);
+            float ndv=max(saturate(dot(specN,eye)),0.001);
             // Rough surfaces have less grazing reflection; smooth glass
             // and chrome preserve view-dependent Fresnel.
-            float3 grazing=float3(1.0-rough,1.0-rough,1.0-rough);
+            float3 grazing=float3(1.0-filteredRough,1.0-filteredRough,1.0-filteredRough);
             float3 bakedF=bakedF0+(max(grazing,bakedF0)-bakedF0)*pow(1.0-ndv,5.0);
             reflection=(studio+mapLight)*bakedF*legacySpecularTint*max(specular_intensity,0.0)*ao;
             if(gltf_alpha_mode>2.5 && metal<0.1 && rough<0.35 && use_reflection_probe>0.5)
@@ -786,6 +856,13 @@ technique Draw {
     pass {
         vertex_shader = VSDefault(v);
         pixel_shader = FXAA(v);
+    }
+}
+
+technique ProbeFilter {
+    pass {
+        vertex_shader = VSDefault(v);
+        pixel_shader = PSProbeFilter(v);
     }
 }
 

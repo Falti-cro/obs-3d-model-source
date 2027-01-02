@@ -273,6 +273,7 @@ struct ModelSource {
     gs_eparam_t *param_reflection_probe_tex = nullptr;
     gs_eparam_t *param_use_reflection_probe = nullptr;
     gs_eparam_t *param_probe_capture = nullptr;
+    gs_eparam_t *param_probe_filter_roughness = nullptr;
     gs_eparam_t *param_diffuse_tex = nullptr;
     gs_eparam_t *param_normal_tex = nullptr;
     gs_eparam_t *param_use_normal_map = nullptr;
@@ -345,6 +346,7 @@ struct ModelSource {
     gs_texture_t *fallback_texture = nullptr;
     gs_texture_t *environment_texture = nullptr;
     gs_texrender_t *reflection_probe_target = nullptr;
+    gs_texrender_t *reflection_probe_filtered = nullptr;
     bool reflection_probe_valid = false;
     bool reflection_probe_attempted = false;
     std::array<float,14> reflection_probe_state{};
@@ -2435,6 +2437,10 @@ void release_render_materials(ModelSource *data)
         gs_texrender_destroy(data->reflection_probe_target);
         data->reflection_probe_target=nullptr;
     }
+    if(data->reflection_probe_filtered) {
+        gs_texrender_destroy(data->reflection_probe_filtered);
+        data->reflection_probe_filtered=nullptr;
+    }
     data->reflection_probe_valid=false;
     data->reflection_probe_attempted=false;
     for (auto &material : data->render_materials) {
@@ -3707,6 +3713,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
         data->param_reflection_probe_tex=gs_effect_get_param_by_name(data->effect,"reflection_probe_tex");
         data->param_use_reflection_probe=gs_effect_get_param_by_name(data->effect,"use_reflection_probe");
         data->param_probe_capture=gs_effect_get_param_by_name(data->effect,"probe_capture");
+        data->param_probe_filter_roughness=gs_effect_get_param_by_name(data->effect,"probe_filter_roughness");
         data->param_diffuse_tex = gs_effect_get_param_by_name(data->effect, "diffuse_tex");
         data->param_normal_tex = gs_effect_get_param_by_name(data->effect, "normal_tex");
         data->param_use_normal_map = gs_effect_get_param_by_name(data->effect, "use_normal_map");
@@ -3767,7 +3774,7 @@ void *source_create(obs_data_t *settings, obs_source_t *source)
             !data->param_light_intensity || !data->param_ambient_intensity || !data->param_specular_intensity ||
             !data->param_environment_tex || !data->param_environment_intensity ||
             !data->param_studio_reflection_intensity || !data->param_use_environment ||
-            !data->param_reflection_probe_tex || !data->param_use_reflection_probe || !data->param_probe_capture ||
+            !data->param_reflection_probe_tex || !data->param_use_reflection_probe || !data->param_probe_capture || !data->param_probe_filter_roughness ||
             !data->param_diffuse_tex || !data->param_normal_tex || !data->param_use_normal_map || !data->param_ambient_color || !data->param_specular_color ||
             !data->param_emissive_color || !data->param_emissive_tex || !data->param_use_emissive_map ||
             !data->param_occlusion_tex || !data->param_use_occlusion || !data->param_occlusion_strength ||
@@ -4428,8 +4435,8 @@ bool draw_model_materials(ModelSource *data,float radians,bool frame_force_light
         // shared model state before each material technique.
         if(capture && material.material.gltf_alpha_mode==3) continue;
         bind_shared_model_uniforms(data, radians, frame_force_lighting);
-        auto *probe_texture=(!capture&&frame_lightmaps&&data->reflection_probe_valid&&data->reflection_probe_target)
-            ? gs_texrender_get_texture(data->reflection_probe_target) : nullptr;
+        auto *probe_texture=(!capture&&frame_lightmaps&&data->reflection_probe_valid&&data->reflection_probe_filtered)
+            ? gs_texrender_get_texture(data->reflection_probe_filtered) : nullptr;
         gs_effect_set_float(data->param_probe_capture,capture?1.0f:0.0f);
         gs_effect_set_float(data->param_use_reflection_probe,probe_texture?1.0f:0.0f);
         gs_effect_set_texture(data->param_reflection_probe_tex,probe_texture?probe_texture:data->fallback_texture);
@@ -4512,6 +4519,49 @@ bool draw_model_materials(ModelSource *data,float radians,bool frame_force_light
     return model_pass;
 }
 
+// Build seam-aware GGX roughness levels on the GPU only when the scene
+// probe changes. Never sample the atlas while writing to it.
+bool prefilter_reflection_probe(ModelSource *data)
+{
+    auto *raw=gs_texrender_get_texture(data->reflection_probe_target);
+    if(!raw) return false;
+    if(!data->reflection_probe_filtered)
+        data->reflection_probe_filtered=gs_texrender_create(GS_RGBA,GS_ZS_NONE);
+    if(!data->reflection_probe_filtered) return false;
+    gs_texrender_reset(data->reflection_probe_filtered);
+    if(!gs_texrender_begin(data->reflection_probe_filtered,384,496)) return false;
+    auto old_cull=gs_get_cull_mode();
+    gs_set_cull_mode(GS_NEITHER);
+    gs_blend_state_push();
+    gs_enable_blending(false);
+    gs_enable_depth_test(false);
+    vec4 clear;
+    vec4_zero(&clear);
+    gs_clear(GS_CLEAR_COLOR,&clear,0.0f,0);
+    const int sizes[5]={128,64,32,16,8};
+    const float roughness[5]={0.16f,0.35f,0.55f,0.75f,1.0f};
+    int offset=0;
+    bool complete=true;
+    for(int i=0;i<5;++i) {
+        const int w=sizes[i]*3,h=sizes[i]*2;
+        gs_set_viewport(0,offset,w,h);
+        gs_ortho(0.0f,static_cast<float>(w),0.0f,static_cast<float>(h),-1.0f,1.0f);
+        gs_effect_set_texture(data->param_reflection_probe_tex,raw);
+        gs_effect_set_float(data->param_probe_filter_roughness,roughness[i]);
+        bool pass=false;
+        while(gs_effect_loop(data->effect,"ProbeFilter")) {
+            gs_draw_sprite(raw,0,static_cast<uint32_t>(w),static_cast<uint32_t>(h));
+            pass=true;
+        }
+        complete=complete&&pass;
+        offset+=h;
+    }
+    gs_blend_state_pop();
+    gs_set_cull_mode(old_cull);
+    gs_texrender_end(data->reflection_probe_filtered);
+    return complete&&gs_texrender_get_texture(data->reflection_probe_filtered)!=nullptr;
+}
+
 void update_reflection_probe(ModelSource *data,float radians,bool frame_lightmaps,float intensity,
                              std::chrono::steady_clock::time_point now)
 {
@@ -4571,12 +4621,12 @@ void update_reflection_probe(ModelSource *data,float radians,bool frame_lightmap
     gs_blend_state_pop();
     gs_set_cull_mode(old_cull);
     gs_texrender_end(data->reflection_probe_target);
-    data->reflection_probe_valid=complete&&gs_texrender_get_texture(data->reflection_probe_target)!=nullptr;
+    data->reflection_probe_valid=complete&&prefilter_reflection_probe(data);
     data->reflection_probe_state=state;
     if(data->reflection_probe_valid)
-        blog(LOG_INFO,"[3D Model][Reflection] Scene probe 6x256 captured (opaque geometry and baked light), position=(%.2f %.2f %.2f)",center[0],center[1],center[2]);
+        blog(LOG_INFO,"[3D Model][Reflection] Scene probe 6x256 captured and 5 GGX roughness levels filtered, position=(%.2f %.2f %.2f)",center[0],center[1],center[2]);
     else
-        blog(LOG_WARNING,"[3D Model][Reflection] Scene probe unavailable; using studio fallback");
+        blog(LOG_WARNING,"[3D Model][Reflection] Scene probe/prefilter unavailable; using studio fallback");
 }
 
 void source_render(void *opaque, gs_effect_t *)

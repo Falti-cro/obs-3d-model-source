@@ -52,8 +52,8 @@ assert 'use_unreal_lightmaps.exchange' in plugin and 'unreal_lightmap_intensity.
 assert 'base_linear = max(diffuse_color.rgb,0.0)*SRGBToLinear(base_sample.rgb)' in shader
 assert 'base_linear*(1.0-metal)*irradiance*ao*normalDetail' in shader
 assert 'localEnergy*0.35' in shader and 'BakedShoulder(hdr)' in shader
-assert 'FilteredProbe(R,rough)' in shader
-assert 'BakedViewVector(v)' in shader and 'ViewToWorldDirection(reflect(-eye,N))' in shader
+assert 'FilteredProbe(R,filteredRough)' in shader
+assert 'BakedViewVector(v)' in shader and 'ViewToWorldDirection(reflect(-eye,specN))' in shader
 assert 'm.occlusion_image=mapped(g->occlusion_texture)' in loader
 assert 'cached_material(key+"/occlusion"' in plugin
 assert 'gs_effect_set_texture(data->param_occlusion_tex' in plugin

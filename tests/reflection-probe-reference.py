@@ -43,7 +43,7 @@ root=Path(__file__).resolve().parents[1]
 shader=(root/"data/effects/model.effect").read_text(encoding="utf-8")
 plugin=(root/"src/plugin-main.cpp").read_text(encoding="utf-8")
 assert "return -normalize(p)" in shader
-assert "probe_capture>0.5" in shader and "FilteredProbe(R,rough)" in shader
+assert "probe_capture>0.5" in shader and "FilteredProbe(R,filteredRough)" in shader
 assert "if(capture && material.material.gltf_alpha_mode==3) continue" in plugin
 assert "(!capture&&frame_lightmaps&&data->reflection_probe_valid" in plugin
 assert "gs_texrender_begin(data->reflection_probe_target,face*3,face*2)" in plugin
@@ -52,7 +52,30 @@ assert "std::chrono::milliseconds(750)" in plugin and "dirty=motion>64.0f" in pl
 assert "gs_texrender_destroy(data->reflection_probe_target)" in plugin
 assert "frame_lightmaps||data->studio_reflection_intensity<=0.0f" in plugin
 assert "gs_effect_set_texture(data->param_reflection_probe_tex,probe_texture?probe_texture:data->fallback_texture)" in plugin
-assert "data->reflection_probe_valid=complete&&gs_texrender_get_texture" in plugin
+assert "data->reflection_probe_valid=complete&&prefilter_reflection_probe(data)" in plugin
 assert plugin.index("update_reflection_probe(data,",plugin.index("void source_render"))<plugin.index("gs_texrender_begin(data->target",plugin.index("void source_render"))
 assert "gs_blend_state_pop()" in plugin[plugin.index("void update_reflection_probe"):plugin.index("void source_render")]
-print("Reflection probe atlas faces, camera inverse, cache and ownership contracts passed")
+# Packed filtered atlas must have no overlap/bleed across faces or levels.
+sizes=(128,64,32,16,8)
+offsets=(0,256,384,448,480)
+assert sum(2*n for n in sizes)==496
+for n,offset in zip(sizes,offsets):
+    assert 3*n<=384 and offset+2*n<=496
+    for d in [(1,.99,-.8),(.2,-1,.4),(-1,.5,-.4),(0,0,1)]:
+        f,uv=lookup(d)
+        x=f%3*n+max(.5,min(n-.5,uv[0]*n))
+        y=offset+f//3*n+max(.5,min(n-.5,uv[1]*n))
+        assert f%3*n+.5<=x<=(f%3+1)*n-.5
+        assert offset+f//3*n+.5<=y<=offset+(f//3+1)*n-.5
+assert "technique ProbeFilter" in shader and "PSProbeFilter" in shader
+assert "for(int i=0;i<32;++i)" in shader
+assert "SRGBToLinear(reflection_probe_tex.Sample" in shader
+assert "LinearToSRGB(sum/max(total,0.0001))" in shader
+assert "float filteredRough=clamp(sqrt(saturate(rough*rough+variance))+roughFootprint,0.16,1.0)" in shader
+assert "FilteredProbe(R,filteredRough)" in shader
+assert "gs_texrender_begin(data->reflection_probe_filtered,384,496)" in plugin
+assert "gs_draw_sprite(raw,0,static_cast<uint32_t>(w),static_cast<uint32_t>(h))" in plugin
+assert "gs_texrender_destroy(data->reflection_probe_filtered)" in plugin
+assert "gs_texrender_get_texture(data->reflection_probe_filtered) : nullptr" in plugin
+assert plugin.index("gs_texrender_end(data->reflection_probe_target)")<plugin.index("data->reflection_probe_valid=complete&&prefilter_reflection_probe(data)")
+print("Reflection probe atlas, camera inverse, 5 roughness levels and specular anti-aliasing contracts passed")
