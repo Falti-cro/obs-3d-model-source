@@ -9,6 +9,35 @@ inline constexpr double max_tick_seconds=0.033;
 constexpr bool eligible(bool foreground, bool previewFocus, bool dragging) {
     return foreground && (previewFocus || dragging);
 }
+// Native OBSQTDisplay may not receive hover events or retain Qt focus
+// while Alt is down. The cursor must still be over the foreground preview
+// (or a LeftButton drag that started there), never over another application.
+constexpr bool alt_eligible(bool foreground,bool walk,bool alt,bool competing,
+                            bool inside,bool leftDrag,bool overlay,bool otherButtons) {
+    return foreground && walk && alt && !competing && !otherButtons &&
+        (leftDrag || (inside && !overlay));
+}
+struct AltDelta {
+    bool began=false,ended=false;
+    double dx=0,dy=0;
+};
+struct AltPointer {
+    bool active=false;
+    double x=0,y=0;
+    AltDelta sample(bool enabled,double nextX,double nextY) {
+        if(!enabled) {
+            const bool was=active;active=false;
+            return {false,was,0,0};
+        }
+        if(!active) {
+            active=true;x=nextX;y=nextY;
+            return {true,false,0,0};
+        }
+        const AltDelta d{false,false,nextX-x,nextY-y};
+        x=nextX;y=nextY;
+        return d;
+    }
+};
 constexpr Directions directions(bool w, bool a, bool s, bool d, bool q, bool e, bool modified) {
     return modified ? Directions{0,0,0} :
         Directions{int(a)-int(d),int(w)-int(s),int(e)-int(q)};

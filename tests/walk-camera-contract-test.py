@@ -10,18 +10,18 @@ assert "o.pos=WalkClip(vp)" in shader and "o.pos=WalkClip(WalkView(p))" in shade
 assert shader.count("o.uv_projective=float3(v.uv.x,1.0-v.uv.y,1.0)")==2
 assert shader.count("o.pos = mul(float4(p, 1.0), ViewProj);")==2
 assert "obs_data_set_default_int(settings,\"navigation_mode\",0)" in plugin
-assert "if(!walkMode)finishKeys()" in plugin
+assert "if(!walkMode){endAltOrbit();finishKeys();}" in plugin
 assert "if (walkMode && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease))" in plugin
 assert "walk_camera::move(read_walk_settings(settings),-horizontal" in plugin
 assert "if(walkMode)" in plugin
-assert "if(!movement_timer_->isActive())finish_slider_edit(sourceName)" in plugin
+assert "if(!movement_timer_->isActive()&&!alt_pointer_.active)finish_slider_edit(sourceName)" in plugin
 assert "p.navigation_mode=data->navigation_mode" in plugin
 assert "put(\"walk_yaw\",p.walk.yaw)" in plugin
 assert "bind_walk_uniforms(data,radians)" in plugin
 assert "if(data->navigation_mode==0) draw_perspective_guides" in plugin
 assert "if(walkMode && !movement_timer_->isActive())startMovementTimer();" in plugin
 assert "GetAsyncKeyState(vk)&0x8000" in plugin
-assert "GetForegroundWindow()==reinterpret_cast<HWND>(dialog->winId())" in plugin
+assert "const HWND foreground=GetForegroundWindow()" in plugin and "GetAncestor(foreground,GA_ROOT)==root" in plugin
 assert "walk_input::eligible(foregroundProperties()" in plugin
 assert "if(!walkInputEligible())" in plugin
 assert "(!walkMode || active_button_==Qt::NoButton)" in plugin
@@ -35,6 +35,12 @@ assert "walk_input::step_seconds" in key_tick
 assert "const bool q=physicalDown('Q'),e=physicalDown('E')" in key_tick
 assert "vertical*seconds*speed/norm" in key_tick
 assert "walk_camera::orbit_focus(p," in plugin
+assert "QCursor::pos()" in plugin
+assert "physicalDown(VK_LMENU)||physicalDown(VK_RMENU)" in plugin
+assert "alt_timer->setInterval(16)" in plugin
+assert "walk_input::alt_eligible" in plugin
+assert "alt_pointer_.sample(true,local.x(),local.y())" in plugin
+assert "pollAltOrbit();" in plugin
 assert "alt_orbit_distance_=automatic_walk_focus(source_,p)" in plugin
 assert "setMouseTracking(true)" in plugin
 assert "movement_timer_->setInterval(16)" in plugin

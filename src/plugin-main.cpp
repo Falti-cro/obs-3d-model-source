@@ -1088,6 +1088,14 @@ public:
         movement_timer_->setInterval(16);
         movement_timer_->setTimerType(Qt::PreciseTimer);
         connect(movement_timer_,&QTimer::timeout,this,[this]() { moveCameraKeys(); });
+        // Native preview windows do not reliably emit Qt hover events while
+        // Alt is pressed. Poll only the foreground preview, independently of
+        // mouse-button capture and the ordinary WASD timer.
+        auto *alt_timer=new QTimer(this);
+        alt_timer->setInterval(16);
+        alt_timer->setTimerType(Qt::PreciseTimer);
+        connect(alt_timer,&QTimer::timeout,this,[this]{pollAltOrbit();});
+        alt_timer->start();
         if(source && source->source) {
             camera_ui_weak_=obs_source_get_weak_source(source->source);
             camera_ui_revision_=source->camera_ui_revision;
@@ -1113,8 +1121,8 @@ protected:
         // OBSQTDisplay is a native window. A native mouse grab can move
         // keyboard focus away from the Qt widget while the Properties dialog
         // stays foreground. Do not terminate an active Walk drag on that.
+        if (event->type() == QEvent::Hide)endAltOrbit();
         if (event->type() == QEvent::Hide ||
-            (event->type() == QEvent::Leave && alt_orbit_active_ && active_button_==Qt::NoButton) ||
             (event->type() == QEvent::FocusOut &&
              (!walkMode || active_button_==Qt::NoButton))) {
             finishKeys();
@@ -1133,11 +1141,9 @@ protected:
         // receive ordinary keyboard events without intercepting them.
         if (walkMode && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)) {
             auto *key=static_cast<QKeyEvent*>(event);
-            if(key->key()==Qt::Key_Alt && walkInputEligible()) {
-                if(event->type()==QEvent::KeyRelease) {
-                    alt_orbit_active_=false;
-                    if(active_button_==Qt::NoButton)finishKeys();
-                }
+            if(key->key()==Qt::Key_Alt && foregroundProperties()) {
+                if(event->type()==QEvent::KeyRelease)endAltOrbit();
+                else pollAltOrbit();
                 return true;
             }
             if(isMovementKey(key->key())) {
@@ -1171,8 +1177,7 @@ protected:
             // received here are already in OBSQTDisplay-local coordinates.
             const QPointF localPosition = mouse->position();
 
-            if(!walkMode)finishKeys();
-            alt_orbit_active_=false;
+            if(!walkMode){endAltOrbit();finishKeys();}
             obsQtDisplay_->setFocus(Qt::MouseFocusReason);
             active_button_ = mouse->button();
             last_widget_position_ = localPosition;
@@ -1202,6 +1207,7 @@ protected:
             // Start the independent key poll even if no key was held when
             // the drag began. Keys pressed later must work with capture held.
             if(walkMode && !movement_timer_->isActive())startMovementTimer();
+            if(walkMode)pollAltOrbit();
             return true;
         }
 
@@ -1216,43 +1222,21 @@ protected:
                 // began outside the gizmo owns the mouse until release, so
                 // crossing the gizmo cannot swallow part of the pan.
                 last_widget_position_ = mouse->position();
-                if(alt_orbit_active_ && active_button_==Qt::NoButton)finishKeys();
+                if(alt_pointer_.active && active_button_==Qt::NoButton)endAltOrbit();
                 return true;
             }
-            // Alt moves around the centered focus point in the current Walk
-            // projection. It also works without a held mouse button, only in
-            // the focused preview, and never starts inside either overlay.
-            const bool altOrbit=walkMode && walkInputEligible() &&
-                (mouse->modifiers().testFlag(Qt::AltModifier)||physicalDown(VK_MENU)) &&
-                !physicalDown(VK_CONTROL)&&!physicalDown(VK_LWIN)&&!physicalDown(VK_RWIN) &&
-                (active_button_==Qt::LeftButton ||
-                 (active_button_==Qt::NoButton&&getPreviewImageRect().contains(mouse->position())&&
-                  !isInsideNavigationSwitch(mouse->globalPosition())));
-            if(altOrbit && !alt_orbit_active_) {
-                if(auto *settings=obs_source_get_settings(source_->source)) {
-                    const auto p=read_walk_settings(settings);
-                    obs_data_release(settings);
-                    // Model reloads and the mesh read share the graphics
-                    // context. Pick only once at the beginning of a gesture.
-                    obs_enter_graphics();
-                    alt_orbit_distance_=automatic_walk_focus(source_,p);
-                    obs_leave_graphics();
-                    alt_orbit_active_=true;
+            // The native sampler is the only owner of Alt orbit deltas.
+            // Calling it from a mouse event as well catches very short drags;
+            // it consumes the same cursor sample so no movement is doubled.
+            if(walkMode && (alt_pointer_.active || physicalAltDown())) {
+                pollAltOrbit();
+                if(alt_pointer_.active ||
+                   (physicalAltDown() && (active_button_==Qt::LeftButton||active_button_==Qt::NoButton))) {
                     last_widget_position_=mouse->position();
-                    if(!movement_timer_->isActive()) {
-                        if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
-                        startMovementTimer();
-                    }
+                    return true;
                 }
-                return true; // First sample only establishes an anchor.
             }
-            if(!altOrbit && alt_orbit_active_) {
-                alt_orbit_active_=false;
-                last_widget_position_=mouse->position();
-                if(active_button_==Qt::NoButton)finishKeys();
-                return true; // Transition back without a jump.
-            }
-            if (active_button_ == Qt::NoButton && !altOrbit) {
+            if (active_button_ == Qt::NoButton) {
                 last_widget_position_=mouse->position();
                 return QObject::eventFilter(watched, event);
             }
@@ -1276,12 +1260,7 @@ protected:
                 obs_data_t *settings=obs_source_get_settings(source_->source);
                 if(!settings)return true;
                 auto p=read_walk_settings(settings);
-                if(altOrbit) {
-                    p=walk_camera::orbit_focus(p,
-                        widgetDelta.x()*180.0/std::max(1,obsQtDisplay_->width()),
-                        -widgetDelta.y()*90.0/std::max(1,obsQtDisplay_->height()),
-                        alt_orbit_distance_);
-                } else if(active_button_==Qt::LeftButton) {
+                if(active_button_==Qt::LeftButton) {
                     p.yaw+=widgetDelta.x()*180.0/std::max(1,obsQtDisplay_->width());
                     p.pitch-=widgetDelta.y()*90.0/std::max(1,obsQtDisplay_->height());
                     p=walk_camera::sanitized(p);
@@ -1390,7 +1369,7 @@ protected:
 
 private:
     QTimer *movement_timer_=nullptr;
-    bool alt_orbit_active_=false;
+    walk_input::AltPointer alt_pointer_;
     double alt_orbit_distance_=walk_camera::default_focus;
     std::chrono::steady_clock::time_point last_move_{};
     obs_weak_source_t *camera_ui_weak_=nullptr;
@@ -1416,24 +1395,86 @@ private:
     static bool physicalDown(int vk) {
         return (GetAsyncKeyState(vk)&0x8000)!=0;
     }
+    static bool physicalAltDown() {
+        return physicalDown(VK_MENU)||physicalDown(VK_LMENU)||physicalDown(VK_RMENU)||
+            QApplication::queryKeyboardModifiers().testFlag(Qt::AltModifier);
+    }
     bool foregroundProperties() const {
         if(!obsQtDisplay_||!obsQtDisplay_->isVisible())return false;
         QWidget *dialog=obsQtDisplay_->window();
-        return dialog && GetForegroundWindow()==reinterpret_cast<HWND>(dialog->winId());
+        if(!dialog)return false;
+        const HWND foreground=GetForegroundWindow();
+        const HWND root=reinterpret_cast<HWND>(dialog->winId());
+        return foreground&&(foreground==root||GetAncestor(foreground,GA_ROOT)==root);
     }
     bool walkInputEligible() const {
         return walk_input::eligible(foregroundProperties(),
             obsQtDisplay_ && obsQtDisplay_->hasFocus(),active_button_!=Qt::NoButton);
+    }
+    void endAltOrbit() {
+        const auto ended=alt_pointer_.sample(false,0,0);
+        if(!ended.ended)return;
+        if(source_ && source_->source) {
+            refreshCameraSliders();
+            if(active_button_==Qt::NoButton&&!movement_timer_->isActive())
+                finish_slider_edit(source_->source_name);
+            blog(LOG_INFO,"[3D Model] Walk Alt orbit: ended");
+        }
+    }
+    void pollAltOrbit() {
+        // Never sample keyboard/cursor outside this foreground dialog.
+        if(!source_||!source_->source||!obsQtDisplay_||!foregroundProperties()||
+           source_->navigation_mode!=1||!physicalAltDown()) {
+            endAltOrbit();return;
+        }
+        const QPoint global=QCursor::pos();
+        const QPointF local=obsQtDisplay_->mapFromGlobal(global);
+        const bool competing=physicalDown(VK_CONTROL)||physicalDown(VK_LWIN)||physicalDown(VK_RWIN);
+        const bool leftDrag=active_button_==Qt::LeftButton&&physicalDown(VK_LBUTTON);
+        const bool otherButtons=physicalDown(VK_RBUTTON)||physicalDown(VK_MBUTTON);
+        const bool inside=getPreviewImageRect().contains(local);
+        const bool overlay=isInsideLightGizmo(global)||isInsideNavigationSwitch(global);
+        // Alt can temporarily take Qt keyboard focus away from OBSQTDisplay.
+        // Foreground + native cursor containment is sufficient for hover orbit.
+        if(!walk_input::alt_eligible(true,true,true,competing,inside,leftDrag,overlay,otherButtons)) {
+            endAltOrbit();return;
+        }
+        const auto delta=alt_pointer_.sample(true,local.x(),local.y());
+        last_widget_position_=local; // No jump on the next ordinary drag.
+        if(!delta.began&&delta.dx==0.0&&delta.dy==0.0)return;
+        auto *settings=obs_source_get_settings(source_->source);
+        if(!settings){endAltOrbit();return;}
+        if(obs_data_get_int(settings,"navigation_mode")!=1) {
+            obs_data_release(settings);endAltOrbit();return;
+        }
+        const auto p=read_walk_settings(settings);
+        if(delta.began) {
+            // The current center ray defines the pivot once per gesture.
+            // Model reloads share the graphics context with the mesh read.
+            obs_enter_graphics();
+            alt_orbit_distance_=automatic_walk_focus(source_,p);
+            obs_leave_graphics();
+            obs_data_release(settings);
+            begin_slider_edit(source_->source_name);
+            blog(LOG_INFO,"[3D Model] Walk Alt orbit: started, focus %.4f",alt_orbit_distance_);
+            return;
+        }
+        const auto pose=walk_camera::orbit_focus(p,
+            delta.dx*180.0/std::max(1,obsQtDisplay_->width()),
+            -delta.dy*90.0/std::max(1,obsQtDisplay_->height()),
+            alt_orbit_distance_);
+        write_walk_settings(settings,pose);
+        obs_source_update(source_->source,settings);
+        obs_data_release(settings);
     }
     void startMovementTimer() {
         last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(8);
         movement_timer_->start();
     }
     void finishKeys() {
-        alt_orbit_active_=false;
         if(!movement_timer_||!movement_timer_->isActive())return;
         movement_timer_->stop();
-        if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton)finish_slider_edit(source_->source_name); }
+        if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton&&!alt_pointer_.active)finish_slider_edit(source_->source_name); }
     }
     void moveCameraKeys() {
         // Recheck the mode even if it changes while the timer is running.
@@ -1457,17 +1498,16 @@ private:
         last_move_=now;
         // Poll only the controls of this focused/dragging foreground preview,
         // never other applications, and never store or log key samples.
-        const bool modified=physicalDown(VK_CONTROL)||physicalDown(VK_MENU)||
+        const bool modified=physicalDown(VK_CONTROL)||physicalAltDown()||
             physicalDown(VK_LWIN)||physicalDown(VK_RWIN);
         const bool w=physicalDown('W'),a=physicalDown('A'),s=physicalDown('S'),d=physicalDown('D');
         const bool q=physicalDown('Q'),e=physicalDown('E');
-        if(!physicalDown(VK_MENU))alt_orbit_active_=false;
         const auto keys=walk_input::directions(w,a,s,d,q,e,modified);
         const int horizontal=keys.horizontal,forward=keys.forward,vertical=keys.vertical;
         if(!horizontal&&!forward&&!vertical) {
             // Keep polling throughout the drag, even if all keys are up.
             // Opposing keys cancel motion without ending a held-key gesture.
-            if(!walk_input::keepPolling(active_button_!=Qt::NoButton,w||a||s||d||q||e,alt_orbit_active_))
+            if(!walk_input::keepPolling(active_button_!=Qt::NoButton,w||a||s||d||q||e,alt_pointer_.active))
                 finishKeys();
             return;
         }
@@ -1622,7 +1662,7 @@ private:
         active_button_ = Qt::NoButton;
         if (obsQtDisplay_ && QWidget::mouseGrabber() == obsQtDisplay_)
             obsQtDisplay_->releaseMouse();
-        if(!movement_timer_->isActive())finish_slider_edit(sourceName);
+        if(!movement_timer_->isActive()&&!alt_pointer_.active)finish_slider_edit(sourceName);
     }
 
     QRectF getPreviewImageRect() const
