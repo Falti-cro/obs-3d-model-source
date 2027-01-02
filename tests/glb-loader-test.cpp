@@ -94,8 +94,10 @@ int main() {
         const auto first=sub.vertices[0].lightmap_uv;
         if(near(sub.lightmap.scale[3],4)) {
             check(near(first[0],.2f)&&near(first[1],.2f)&&near(sub.lightmap.add[3],-1),"First atlas scale/bias & decode");
+            check(sub.lightmap.diagnostic_index==0&&sub.lightmap.diagnostic_texcoord==1&&near(sub.lightmap.diagnostic_atlas[0],.5f),"First diagnostic mapping metadata");
         } else {
             check(near(sub.lightmap.scale[3],5)&&near(first[0],.65f)&&near(first[1],.25f)&&near(sub.lightmap.add[3],-2),"Second atlas scale/bias & decode");
+            check(sub.lightmap.diagnostic_index==1&&sub.lightmap.diagnostic_texcoord==1&&near(sub.lightmap.diagnostic_atlas[0],.25f),"Second diagnostic mapping metadata");
         }
         ++baked;
     }

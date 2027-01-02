@@ -39,6 +39,9 @@ struct Material {
 struct Lightmap {
     int image = -1;
     std::array<float, 4> scale{}, add{};
+    int diagnostic_index=-1, diagnostic_texcoord=-1;
+    std::array<float,4> diagnostic_atlas{};
+    std::string diagnostic_node;
 };
 struct Submesh {
     std::string material_name;

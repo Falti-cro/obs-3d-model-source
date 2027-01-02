@@ -51,6 +51,7 @@
 
 #include "obj-loader.hpp"
 #include "glb-loader.hpp"
+#include "lightmap-diagnostics.hpp"
 #include "view-pose.hpp"
 #include "depth-range.hpp"
 #include "scene-planes.hpp"
@@ -411,6 +412,9 @@ struct ModelSource {
     bool target_readback_logged = false;
     bool coordinate_diagnostics_logged = false;
     bool lighting_diagnostics_logged = false;
+    bool lm_diag_seen=false, lm_diag_pending=false;
+    std::array<float,8> lm_diag_state{};
+    std::chrono::steady_clock::time_point lm_diag_changed{};
     bool shader_materials_logged = false;
     bool texture_missing_logged = false;
     bool caller_state_logged = false;
@@ -1088,14 +1092,6 @@ public:
         movement_timer_->setInterval(16);
         movement_timer_->setTimerType(Qt::PreciseTimer);
         connect(movement_timer_,&QTimer::timeout,this,[this]() { moveCameraKeys(); });
-        // Native preview windows do not reliably emit Qt hover events while
-        // Alt is pressed. Poll only the foreground preview, independently of
-        // mouse-button capture and the ordinary WASD timer.
-        auto *alt_timer=new QTimer(this);
-        alt_timer->setInterval(16);
-        alt_timer->setTimerType(Qt::PreciseTimer);
-        connect(alt_timer,&QTimer::timeout,this,[this]{pollAltOrbit();});
-        alt_timer->start();
         if(source && source->source) {
             camera_ui_weak_=obs_source_get_weak_source(source->source);
             camera_ui_revision_=source->camera_ui_revision;
@@ -1121,8 +1117,8 @@ protected:
         // OBSQTDisplay is a native window. A native mouse grab can move
         // keyboard focus away from the Qt widget while the Properties dialog
         // stays foreground. Do not terminate an active Walk drag on that.
-        if (event->type() == QEvent::Hide)endAltOrbit();
         if (event->type() == QEvent::Hide ||
+            (event->type() == QEvent::Leave && alt_orbit_active_ && active_button_==Qt::NoButton) ||
             (event->type() == QEvent::FocusOut &&
              (!walkMode || active_button_==Qt::NoButton))) {
             finishKeys();
@@ -1141,9 +1137,11 @@ protected:
         // receive ordinary keyboard events without intercepting them.
         if (walkMode && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)) {
             auto *key=static_cast<QKeyEvent*>(event);
-            if(key->key()==Qt::Key_Alt && foregroundProperties()) {
-                if(event->type()==QEvent::KeyRelease)endAltOrbit();
-                else pollAltOrbit();
+            if(key->key()==Qt::Key_Alt && walkInputEligible()) {
+                if(event->type()==QEvent::KeyRelease) {
+                    alt_orbit_active_=false;
+                    if(active_button_==Qt::NoButton)finishKeys();
+                }
                 return true;
             }
             if(isMovementKey(key->key())) {
@@ -1177,7 +1175,8 @@ protected:
             // received here are already in OBSQTDisplay-local coordinates.
             const QPointF localPosition = mouse->position();
 
-            if(!walkMode){endAltOrbit();finishKeys();}
+            if(!walkMode)finishKeys();
+            alt_orbit_active_=false;
             obsQtDisplay_->setFocus(Qt::MouseFocusReason);
             active_button_ = mouse->button();
             last_widget_position_ = localPosition;
@@ -1207,7 +1206,6 @@ protected:
             // Start the independent key poll even if no key was held when
             // the drag began. Keys pressed later must work with capture held.
             if(walkMode && !movement_timer_->isActive())startMovementTimer();
-            if(walkMode)pollAltOrbit();
             return true;
         }
 
@@ -1222,21 +1220,43 @@ protected:
                 // began outside the gizmo owns the mouse until release, so
                 // crossing the gizmo cannot swallow part of the pan.
                 last_widget_position_ = mouse->position();
-                if(alt_pointer_.active && active_button_==Qt::NoButton)endAltOrbit();
+                if(alt_orbit_active_ && active_button_==Qt::NoButton)finishKeys();
                 return true;
             }
-            // The native sampler is the only owner of Alt orbit deltas.
-            // Calling it from a mouse event as well catches very short drags;
-            // it consumes the same cursor sample so no movement is doubled.
-            if(walkMode && (alt_pointer_.active || physicalAltDown())) {
-                pollAltOrbit();
-                if(alt_pointer_.active ||
-                   (physicalAltDown() && (active_button_==Qt::LeftButton||active_button_==Qt::NoButton))) {
+            // Alt moves around the centered focus point in the current Walk
+            // projection. It also works without a held mouse button, only in
+            // the focused preview, and never starts inside either overlay.
+            const bool altOrbit=walkMode && walkInputEligible() &&
+                (mouse->modifiers().testFlag(Qt::AltModifier)||physicalDown(VK_MENU)) &&
+                !physicalDown(VK_CONTROL)&&!physicalDown(VK_LWIN)&&!physicalDown(VK_RWIN) &&
+                (active_button_==Qt::LeftButton ||
+                 (active_button_==Qt::NoButton&&getPreviewImageRect().contains(mouse->position())&&
+                  !isInsideNavigationSwitch(mouse->globalPosition())));
+            if(altOrbit && !alt_orbit_active_) {
+                if(auto *settings=obs_source_get_settings(source_->source)) {
+                    const auto p=read_walk_settings(settings);
+                    obs_data_release(settings);
+                    // Model reloads and the mesh read share the graphics
+                    // context. Pick only once at the beginning of a gesture.
+                    obs_enter_graphics();
+                    alt_orbit_distance_=automatic_walk_focus(source_,p);
+                    obs_leave_graphics();
+                    alt_orbit_active_=true;
                     last_widget_position_=mouse->position();
-                    return true;
+                    if(!movement_timer_->isActive()) {
+                        if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
+                        startMovementTimer();
+                    }
                 }
+                return true; // First sample only establishes an anchor.
             }
-            if (active_button_ == Qt::NoButton) {
+            if(!altOrbit && alt_orbit_active_) {
+                alt_orbit_active_=false;
+                last_widget_position_=mouse->position();
+                if(active_button_==Qt::NoButton)finishKeys();
+                return true; // Transition back without a jump.
+            }
+            if (active_button_ == Qt::NoButton && !altOrbit) {
                 last_widget_position_=mouse->position();
                 return QObject::eventFilter(watched, event);
             }
@@ -1260,7 +1280,12 @@ protected:
                 obs_data_t *settings=obs_source_get_settings(source_->source);
                 if(!settings)return true;
                 auto p=read_walk_settings(settings);
-                if(active_button_==Qt::LeftButton) {
+                if(altOrbit) {
+                    p=walk_camera::orbit_focus(p,
+                        widgetDelta.x()*180.0/std::max(1,obsQtDisplay_->width()),
+                        -widgetDelta.y()*90.0/std::max(1,obsQtDisplay_->height()),
+                        alt_orbit_distance_);
+                } else if(active_button_==Qt::LeftButton) {
                     p.yaw+=widgetDelta.x()*180.0/std::max(1,obsQtDisplay_->width());
                     p.pitch-=widgetDelta.y()*90.0/std::max(1,obsQtDisplay_->height());
                     p=walk_camera::sanitized(p);
@@ -1369,7 +1394,7 @@ protected:
 
 private:
     QTimer *movement_timer_=nullptr;
-    walk_input::AltPointer alt_pointer_;
+    bool alt_orbit_active_=false;
     double alt_orbit_distance_=walk_camera::default_focus;
     std::chrono::steady_clock::time_point last_move_{};
     obs_weak_source_t *camera_ui_weak_=nullptr;
@@ -1395,86 +1420,24 @@ private:
     static bool physicalDown(int vk) {
         return (GetAsyncKeyState(vk)&0x8000)!=0;
     }
-    static bool physicalAltDown() {
-        return physicalDown(VK_MENU)||physicalDown(VK_LMENU)||physicalDown(VK_RMENU)||
-            QApplication::queryKeyboardModifiers().testFlag(Qt::AltModifier);
-    }
     bool foregroundProperties() const {
         if(!obsQtDisplay_||!obsQtDisplay_->isVisible())return false;
         QWidget *dialog=obsQtDisplay_->window();
-        if(!dialog)return false;
-        const HWND foreground=GetForegroundWindow();
-        const HWND root=reinterpret_cast<HWND>(dialog->winId());
-        return foreground&&(foreground==root||GetAncestor(foreground,GA_ROOT)==root);
+        return dialog && GetForegroundWindow()==reinterpret_cast<HWND>(dialog->winId());
     }
     bool walkInputEligible() const {
         return walk_input::eligible(foregroundProperties(),
             obsQtDisplay_ && obsQtDisplay_->hasFocus(),active_button_!=Qt::NoButton);
-    }
-    void endAltOrbit() {
-        const auto ended=alt_pointer_.sample(false,0,0);
-        if(!ended.ended)return;
-        if(source_ && source_->source) {
-            refreshCameraSliders();
-            if(active_button_==Qt::NoButton&&!movement_timer_->isActive())
-                finish_slider_edit(source_->source_name);
-            blog(LOG_INFO,"[3D Model] Walk Alt orbit: ended");
-        }
-    }
-    void pollAltOrbit() {
-        // Never sample keyboard/cursor outside this foreground dialog.
-        if(!source_||!source_->source||!obsQtDisplay_||!foregroundProperties()||
-           source_->navigation_mode!=1||!physicalAltDown()) {
-            endAltOrbit();return;
-        }
-        const QPoint global=QCursor::pos();
-        const QPointF local=obsQtDisplay_->mapFromGlobal(global);
-        const bool competing=physicalDown(VK_CONTROL)||physicalDown(VK_LWIN)||physicalDown(VK_RWIN);
-        const bool leftDrag=active_button_==Qt::LeftButton&&physicalDown(VK_LBUTTON);
-        const bool otherButtons=physicalDown(VK_RBUTTON)||physicalDown(VK_MBUTTON);
-        const bool inside=getPreviewImageRect().contains(local);
-        const bool overlay=isInsideLightGizmo(global)||isInsideNavigationSwitch(global);
-        // Alt can temporarily take Qt keyboard focus away from OBSQTDisplay.
-        // Foreground + native cursor containment is sufficient for hover orbit.
-        if(!walk_input::alt_eligible(true,true,true,competing,inside,leftDrag,overlay,otherButtons)) {
-            endAltOrbit();return;
-        }
-        const auto delta=alt_pointer_.sample(true,local.x(),local.y());
-        last_widget_position_=local; // No jump on the next ordinary drag.
-        if(!delta.began&&delta.dx==0.0&&delta.dy==0.0)return;
-        auto *settings=obs_source_get_settings(source_->source);
-        if(!settings){endAltOrbit();return;}
-        if(obs_data_get_int(settings,"navigation_mode")!=1) {
-            obs_data_release(settings);endAltOrbit();return;
-        }
-        const auto p=read_walk_settings(settings);
-        if(delta.began) {
-            // The current center ray defines the pivot once per gesture.
-            // Model reloads share the graphics context with the mesh read.
-            obs_enter_graphics();
-            alt_orbit_distance_=automatic_walk_focus(source_,p);
-            obs_leave_graphics();
-            obs_data_release(settings);
-            begin_slider_edit(source_->source_name);
-            blog(LOG_INFO,"[3D Model] Walk Alt orbit: started, focus %.4f",alt_orbit_distance_);
-            return;
-        }
-        const auto pose=walk_camera::orbit_focus(p,
-            delta.dx*180.0/std::max(1,obsQtDisplay_->width()),
-            -delta.dy*90.0/std::max(1,obsQtDisplay_->height()),
-            alt_orbit_distance_);
-        write_walk_settings(settings,pose);
-        obs_source_update(source_->source,settings);
-        obs_data_release(settings);
     }
     void startMovementTimer() {
         last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(8);
         movement_timer_->start();
     }
     void finishKeys() {
+        alt_orbit_active_=false;
         if(!movement_timer_||!movement_timer_->isActive())return;
         movement_timer_->stop();
-        if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton&&!alt_pointer_.active)finish_slider_edit(source_->source_name); }
+        if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton)finish_slider_edit(source_->source_name); }
     }
     void moveCameraKeys() {
         // Recheck the mode even if it changes while the timer is running.
@@ -1498,16 +1461,17 @@ private:
         last_move_=now;
         // Poll only the controls of this focused/dragging foreground preview,
         // never other applications, and never store or log key samples.
-        const bool modified=physicalDown(VK_CONTROL)||physicalAltDown()||
+        const bool modified=physicalDown(VK_CONTROL)||physicalDown(VK_MENU)||
             physicalDown(VK_LWIN)||physicalDown(VK_RWIN);
         const bool w=physicalDown('W'),a=physicalDown('A'),s=physicalDown('S'),d=physicalDown('D');
         const bool q=physicalDown('Q'),e=physicalDown('E');
+        if(!physicalDown(VK_MENU))alt_orbit_active_=false;
         const auto keys=walk_input::directions(w,a,s,d,q,e,modified);
         const int horizontal=keys.horizontal,forward=keys.forward,vertical=keys.vertical;
         if(!horizontal&&!forward&&!vertical) {
             // Keep polling throughout the drag, even if all keys are up.
             // Opposing keys cancel motion without ending a held-key gesture.
-            if(!walk_input::keepPolling(active_button_!=Qt::NoButton,w||a||s||d||q||e,alt_pointer_.active))
+            if(!walk_input::keepPolling(active_button_!=Qt::NoButton,w||a||s||d||q||e,alt_orbit_active_))
                 finishKeys();
             return;
         }
@@ -1662,7 +1626,7 @@ private:
         active_button_ = Qt::NoButton;
         if (obsQtDisplay_ && QWidget::mouseGrabber() == obsQtDisplay_)
             obsQtDisplay_->releaseMouse();
-        if(!movement_timer_->isActive()&&!alt_pointer_.active)finish_slider_edit(sourceName);
+        if(!movement_timer_->isActive())finish_slider_edit(sourceName);
     }
 
     QRectF getPreviewImageRect() const
@@ -2501,7 +2465,8 @@ void release_gpu(ModelSource *data)
 // Decode GLB image buffers directly, no temporary files. Metallic/roughness
 // use blue/green channels in glTF; split them into the existing scalar maps.
 gs_texture_t *upload_glb_image(const obj::Mesh &mesh, int index, int scalar_channel=-1,
-                               float factor=1.0f, bool normal=false, bool require_alpha=false)
+                               float factor=1.0f, bool normal=false, bool require_alpha=false,
+                               QImage *diagnostic_image=nullptr)
 {
     if(index<0||static_cast<size_t>(index)>=mesh.embedded_images.size()) return nullptr;
     const auto &bytes=mesh.embedded_images[static_cast<size_t>(index)];
@@ -2550,7 +2515,74 @@ gs_texture_t *upload_glb_image(const obj::Mesh &mesh, int index, int scalar_chan
     auto *texture=gs_texture_create(static_cast<uint32_t>(image.width()),static_cast<uint32_t>(image.height()),
                                     GS_RGBA,1,pixels,0);
     if(!texture)blog(LOG_WARNING,"[3D Model] Embedded GLB image %d GPU upload failed",index);
+    if(require_alpha) {
+        blog(LOG_INFO,"[3D Model][LM] atlas image=%d decoded=%dx%d alpha=%d GPU=%s",
+             index,image.width(),image.height(),int(decoded.hasAlphaChannel()),texture?"OK":"FAILED");
+        if(diagnostic_image) *diagnostic_image=image;
+    }
     return texture;
+}
+
+// Only on model upload: sample real triangle centroids from each baked batch.
+// This is a CPU reference, not a GPU readback; it does not change rendering.
+void log_baked_batch(const obj::Submesh &sub,const obj::Material &mat,const QImage *atlas,bool gpu_ok)
+{
+    const auto &lm=sub.lightmap;
+    if(lm.image<0) {
+        blog(LOG_INFO,"[3D Model][LM] no map material='%s' triangles=%zu illum=%d alpha=%d baseImage=%d mode=%s",
+             mat.name.c_str(),sub.vertices.size()/3,mat.illumination_model,mat.gltf_alpha_mode,
+             mat.base_image,mat.illumination_model==0?"unlit":"fallback");
+        return;
+    }
+    const auto &a=lm.diagnostic_atlas;
+    const auto &s=lm.scale;
+    const auto &d=lm.add;
+    std::array<double,2> lo{{1e30,1e30}},hi{{-1e30,-1e30}};
+    for(const auto &v:sub.vertices) for(size_t c=0;c<2;++c) {
+        lo[c]=std::min(lo[c],static_cast<double>(v.lightmap_uv[c]));
+        hi[c]=std::max(hi[c],static_cast<double>(v.lightmap_uv[c]));
+    }
+    blog(LOG_INFO,"[3D Model][LM] mapping=%d node='%s' material='%s' triangles=%zu image=%d TEXCOORD_%d GPU=%s",
+         lm.diagnostic_index,lm.diagnostic_node.c_str(),mat.name.c_str(),sub.vertices.size()/3,lm.image,
+         lm.diagnostic_texcoord,gpu_ok?"OK":"FAILED");
+    blog(LOG_INFO,"[3D Model][LM] map=%d atlasScaleBias=(%.6f %.6f %.6f %.6f) UV=(%.6f %.6f)..(%.6f %.6f) scale=(%.6f %.6f %.6f %.6f) add=(%.6f %.6f %.6f %.6f)",
+         lm.diagnostic_index,a[0],a[1],a[2],a[3],lo[0],lo[1],hi[0],hi[1],s[0],s[1],s[2],s[3],d[0],d[1],d[2],d[3]);
+    if(lo[0]<-0.001||hi[0]>1.001||lo[1]<-0.001||hi[1]>0.501)
+        blog(LOG_WARNING,"[3D Model][LM] map=%d UV exceeds upper-half HQ atlas bounds",lm.diagnostic_index);
+    if(!atlas||atlas->isNull()||atlas->height()<2||atlas->height()%2) {
+        blog(LOG_WARNING,"[3D Model][LM] map=%d missing or invalid two-half atlas",lm.diagnostic_index);
+        return;
+    }
+    double minimum=std::numeric_limits<double>::infinity(),maximum=0,sum=0;
+    std::array<double,3> rgb_sum{};
+    double alpha_min=1,alpha_max=0,res_min=1,res_max=0;
+    size_t sampled=0,clipped=0,near_zero=0;
+    const size_t triangles=sub.vertices.size()/3,stride=std::max<size_t>(1,(triangles+255)/256);
+    for(size_t t=0;t<triangles;t+=stride) {
+        const auto &v0=sub.vertices[t*3].lightmap_uv;
+        const auto &v1=sub.vertices[t*3+1].lightmap_uv;
+        const auto &v2=sub.vertices[t*3+2].lightmap_uv;
+        const double u=(v0[0]+v1[0]+v2[0])/3.0,v=(v0[1]+v1[1]+v2[1])/3.0;
+        if(u<0||u>=1||v<0||v>=0.5) {++clipped;continue;}
+        const int x=std::clamp(static_cast<int>(u*atlas->width()),0,atlas->width()-1);
+        const int y=std::clamp(static_cast<int>(v*atlas->height()),0,atlas->height()/2-1);
+        const auto *p=atlas->constScanLine(y)+4*x;
+        const auto *q=atlas->constScanLine(y+atlas->height()/2)+4*x;
+        const std::array<double,4> coeff{{p[0]/255.0,p[1]/255.0,p[2]/255.0,p[3]/255.0}};
+        const double residual=q[3]/255.0;
+        const auto rgb=lightmap_diag::decode(coeff,residual,s,d);
+        const double l=lightmap_diag::luminance(rgb);
+        minimum=std::min(minimum,l);maximum=std::max(maximum,l);sum+=l;
+        for(size_t c=0;c<3;++c)rgb_sum[c]+=rgb[c];
+        alpha_min=std::min(alpha_min,coeff[3]);alpha_max=std::max(alpha_max,coeff[3]);
+        res_min=std::min(res_min,residual);res_max=std::max(res_max,residual);
+        if(l<0.001)++near_zero;
+        ++sampled;
+    }
+    const double n=static_cast<double>(std::max<size_t>(1,sampled));
+    blog(LOG_INFO,"[3D Model][LM] map=%d CPU-nearest irradiance@1x min/mean/max=%.6f/%.6f/%.6f RGBmean=(%.6f %.6f %.6f) alpha=%.4f..%.4f residual=%.4f..%.4f samples=%zu nearZero=%zu invalid=%zu baseRGB=(%.3f %.3f %.3f) baseImage=%d",
+         lm.diagnostic_index,sampled?minimum:0.0,sum/n,maximum,rgb_sum[0]/n,rgb_sum[1]/n,rgb_sum[2]/n,
+         alpha_min,alpha_max,res_min,res_max,sampled,near_zero,clipped,mat.diffuse[0],mat.diffuse[1],mat.diffuse[2],mat.base_image);
 }
 
 bool upload_mesh(ModelSource *data)
@@ -2581,6 +2613,8 @@ bool upload_mesh(ModelSource *data)
     // into many lightmapped objects must not duplicate its textures in VRAM.
     std::unordered_map<std::string,gs_texture_t *> material_cache;
     std::unordered_map<int,gs_texture_t *> atlas_cache;
+    std::unordered_map<int,QImage> diagnostic_atlases;
+    size_t logged_batches=0, skipped_batches=0;
     auto cached_material=[&](const std::string &key,auto upload) {
         auto [it,inserted]=material_cache.emplace(key,nullptr);
         if(inserted) {
@@ -2593,7 +2627,7 @@ bool upload_mesh(ModelSource *data)
         if(image<0) return static_cast<gs_texture_t *>(nullptr);
         auto [it,inserted]=atlas_cache.emplace(image,nullptr);
         if(inserted) {
-            it->second=upload_glb_image(data->mesh,image,-1,1.0f,false,true);
+            it->second=upload_glb_image(data->mesh,image,-1,1.0f,false,true,&diagnostic_atlases[image]);
             if(it->second) data->glb_owned_textures.push_back(it->second);
         }
         return it->second;
@@ -2674,6 +2708,11 @@ bool upload_mesh(ModelSource *data)
             item.roughness_texture=cached_material(key+"/roughness",[&]{return upload_glb_image(data->mesh,item.material.metallic_roughness_image,1,item.material.roughness);});
             item.emissive_texture=cached_material(key+"/emissive",[&]{return upload_glb_image(data->mesh,item.material.emissive_image);});
             item.lightmap_texture=cached_atlas(item.lightmap.image);
+            if(logged_batches<512) {
+                const auto it=diagnostic_atlases.find(item.lightmap.image);
+                log_baked_batch(submesh,item.material,it==diagnostic_atlases.end()?nullptr:&it->second,item.lightmap_texture!=nullptr);
+                ++logged_batches;
+            } else ++skipped_batches;
         }
 
         
@@ -2681,11 +2720,17 @@ bool upload_mesh(ModelSource *data)
     }
     data->vertex_count = 0;
     for (const auto &m : data->render_materials) data->vertex_count += m.vertex_count;
-    if(!atlas_cache.empty()) {
-        size_t batches=0,atlases=0;
-        for(const auto &m:data->render_materials) if(m.lightmap_texture) ++batches;
+    if(logged_batches||skipped_batches) {
+        size_t mapped=0,batches=0,atlases=0,unlit=0;
+        for(const auto &m:data->render_materials) {
+            if(m.lightmap.image>=0) ++mapped;
+            if(m.lightmap_texture) ++batches;
+            if(m.material.illumination_model==0) ++unlit;
+        }
         for(const auto &entry:atlas_cache) if(entry.second) ++atlases;
         blog(LOG_INFO,"[3D Model] Unreal baked lighting: %zu draw batches, %zu unique atlases uploaded",batches,atlases);
+        blog(LOG_INFO,"[3D Model][LM] upload summary total=%zu mapped=%zu GPU_mapped=%zu atlases=%zu/%zu unlit=%zu fallback=%zu detailOmitted=%zu",
+             data->render_materials.size(),mapped,batches,atlases,atlas_cache.size(),unlit,data->render_materials.size()-batches-unlit,skipped_batches);
     }
 
     
@@ -3130,6 +3175,8 @@ bool load_model(ModelSource *data)
     
     if (data) {
         data->lighting_diagnostics_logged = false;
+        data->lm_diag_seen=false;
+        data->lm_diag_pending=false;
         data->shader_materials_logged = false;
         data->texture_missing_logged = false;
     }
@@ -3154,6 +3201,8 @@ bool load_model(ModelSource *data)
     
 
     if(is_glb) {
+        blog(LOG_INFO,"[3D Model][LM] diagnostic load='%s' bytes=%lld",data->path.c_str(),
+             static_cast<long long>(QFileInfo(QString::fromUtf8(data->path.c_str())).size()));
         blog(LOG_INFO,"[3D Model] GLB: %zu triangles, %zu materials, %zu embedded images",data->mesh.vertices.size()/3,data->mesh.submeshes.size(),data->mesh.embedded_images.size());
         for(const auto &warning:data->mesh.warnings)blog(LOG_WARNING,"[3D Model] %s",warning.c_str());
     }
@@ -4524,6 +4573,31 @@ void source_render(void *opaque, gs_effect_t *)
     const bool frame_force_lighting = data->force_lighting.load(std::memory_order_relaxed);
     const bool frame_lightmaps=data->use_unreal_lightmaps.load(std::memory_order_relaxed);
     const float frame_lightmap_intensity=data->unreal_lightmap_intensity.load(std::memory_order_relaxed);
+    // Log the first effective state, then only settled changes after sliders stop.
+    // Frequent camera changes and ordinary video frames produce no LM log spam.
+    const std::array<float,8> lm_state{{frame_lightmaps?1.0f:0.0f,frame_force_lighting?1.0f:0.0f,
+        frame_lightmap_intensity,data->light_intensity,data->ambient_intensity,data->specular_intensity,
+        data->studio_reflection_intensity,data->environment_intensity}};
+    const auto lm_now=std::chrono::steady_clock::now();
+    if(!data->lm_diag_seen || lm_state!=data->lm_diag_state) {
+        data->lm_diag_state=lm_state;
+        data->lm_diag_changed=lm_now;
+        data->lm_diag_pending=true;
+    }
+    if(data->lm_diag_pending && (!data->lm_diag_seen ||
+       lm_now-data->lm_diag_changed>=std::chrono::milliseconds(250))) {
+        size_t active=0,unlit=0,fallback=0;
+        for(const auto &m:data->render_materials) {
+            if(m.material.illumination_model==0 && !frame_force_lighting) ++unlit;
+            else if(frame_lightmaps&&m.lightmap_texture) ++active;
+            else ++fallback;
+        }
+        blog(LOG_INFO,"[3D Model][LM] render state Baked=%d Force=%d intensity=%.3f main=%.3f ambient=%.3f specular=%.3f studio=%.3f environment=%.3f activeBatches=%zu unlit=%zu fallback=%zu",
+             int(frame_lightmaps),int(frame_force_lighting),frame_lightmap_intensity,data->light_intensity,
+             data->ambient_intensity,data->specular_intensity,data->studio_reflection_intensity,data->environment_intensity,active,unlit,fallback);
+        data->lm_diag_seen=true;
+        data->lm_diag_pending=false;
+    }
     bool model_pass = false;
     for (const auto &material : data->render_materials) {
         // OBS clears effect parameter values at technique end; rebind the

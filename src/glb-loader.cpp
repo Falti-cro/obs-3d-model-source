@@ -183,6 +183,9 @@ struct Importer {
                 lm.atlas[0]>0 && lm.atlas[1]>0 &&
                 lm.atlas[0]+lm.atlas[2]<=1.001f && lm.atlas[1]+lm.atlas[3]<=1.001f &&
                 lm.atlas[2]>=0 && lm.atlas[3]>=0;
+            lm.map.diagnostic_index=static_cast<int>(&lm-lightmaps.data());
+            lm.map.diagnostic_texcoord=lm.texcoord;
+            lm.map.diagnostic_atlas=lm.atlas;
             if(valid) {
                 cgltf_texture_view view{};
                 view.texture=&data.textures[texture];
@@ -262,7 +265,7 @@ struct Importer {
             throw std::runtime_error("GLB contains non-finite vertex attributes.");
         return values;
     }
-    void primitive(const cgltf_primitive &p,const float *matrix,int lightmap) {
+    void primitive(const cgltf_primitive &p,const float *matrix,int lightmap,const char *node_name) {
         if(p.type!=cgltf_primitive_type_triangles && p.type!=cgltf_primitive_type_triangle_strip && p.type!=cgltf_primitive_type_triangle_fan) {
             warn("Skipped non-triangle GLB primitive."); return;
         }
@@ -326,6 +329,7 @@ struct Importer {
                 obj::Submesh sub;
                 sub.material_name=mat.material.name;
                 sub.lightmap=lightmaps[lightmap].map;
+                sub.lightmap.diagnostic_node=node_name?node_name:"(unnamed)";
                 mesh.submeshes.push_back(std::move(sub));
             }
         }
@@ -381,7 +385,7 @@ struct Importer {
             if(node->has_mesh_gpu_instancing)throw std::runtime_error("GLB GPU instancing requires a flattened export.");
             float matrix[16];cgltf_node_transform_world(node,matrix);
             const int lm=node_lightmap(*node);
-            for(size_t i=0;i<node->mesh->primitives_count;++i)primitive(node->mesh->primitives[i],matrix,lm);
+            for(size_t i=0;i<node->mesh->primitives_count;++i)primitive(node->mesh->primitives[i],matrix,lm,node->name);
         }
         if(data.animations_count)warn("GLB animations are ignored; static geometry only.");
         mesh.submeshes.erase(std::remove_if(mesh.submeshes.begin(),mesh.submeshes.end(),[](const auto &s){return s.vertices.empty();}),mesh.submeshes.end());
