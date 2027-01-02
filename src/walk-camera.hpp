@@ -105,6 +105,26 @@ inline std::array<double,3> sightline(const Pose&p) {
     const double y=p.yaw*pi/180.0,t=p.pitch*pi/180.0;
     return {{std::sin(y)*std::cos(t),std::sin(t),std::cos(y)*std::cos(t)}};
 }
+// Temporary orbit stays in the Walk projection. Rotate yaw/pitch around
+// the current centered focus point; do not switch to a different camera or
+// alter FOV/zoom. Refuse out-of-range poses instead of clamping the axes
+// independently and moving the pivot.
+inline Pose orbit_focus(Pose p,double yaw_delta,double pitch_delta,double distance) {
+    p=sanitized(p);
+    if(!std::isfinite(yaw_delta)||!std::isfinite(pitch_delta))return p;
+    const auto old=sightline(p);
+    const double radius=focus_distance(distance);
+    Pose next=p;
+    next.yaw=std::remainder(p.yaw+yaw_delta,360.0);
+    next.pitch=std::clamp(p.pitch+pitch_delta,-89.0,89.0);
+    const auto direction=sightline(next);
+    for(int i=0;i<3;++i) {
+        next.position[i]=p.position[i]+radius*(old[i]-direction[i]);
+        if(next.position[i]<-30.0||next.position[i]>30.0)return p;
+    }
+    next.focus=radius;
+    return next;
+}
 inline void preserve_coupled_flight(Pose &p,const Pose&a,const Pose&b,double t) {
     if(t<=0||t>=1)return;
     const auto da=sightline(a),db=sightline(b);

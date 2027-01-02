@@ -424,6 +424,7 @@ struct ModelSource {
 // it is not a bitmap and never enters source_render().
 void begin_slider_edit(const std::string &source_name);
 void finish_slider_edit(const std::string &source_name);
+double automatic_walk_focus(ModelSource *data,const walk_camera::Pose&camera);
 
 walk_camera::Pose read_walk_settings(obs_data_t *settings) {
     walk_camera::Pose p;
@@ -980,7 +981,7 @@ public:
         orbit_->setStyleSheet(QStringLiteral("border-top-left-radius:4px; border-bottom-left-radius:4px;"));
         walk_->setStyleSheet(QStringLiteral("border-top-right-radius:4px; border-bottom-right-radius:4px;"));
         orbit_->setToolTip(QStringLiteral("Orbit: inspect the model"));
-        walk_->setToolTip(QStringLiteral("Walk: first-person view with WASD"));
+        walk_->setToolTip(QStringLiteral("Walk: WASD, Q/E height, Alt + mouse orbit"));
         connect(orbit_,&QPushButton::clicked,this,[this]{selectMode(0);});
         connect(walk_,&QPushButton::clicked,this,[this]{selectMode(1);});
         auto *timer=new QTimer(this);
@@ -1082,9 +1083,10 @@ public:
         : QObject(parent), source_(source), obsQtDisplay_(preview)
     {
         setObjectName(QStringLiteral("3dModelCameraInteractionEventFilter"));
-        if(preview) preview->setFocusPolicy(Qt::StrongFocus);
+        if(preview) {preview->setFocusPolicy(Qt::StrongFocus);preview->setMouseTracking(true);}
         movement_timer_=new QTimer(this);
-        movement_timer_->setInterval(33);
+        movement_timer_->setInterval(16);
+        movement_timer_->setTimerType(Qt::PreciseTimer);
         connect(movement_timer_,&QTimer::timeout,this,[this]() { moveCameraKeys(); });
         if(source && source->source) {
             camera_ui_weak_=obs_source_get_weak_source(source->source);
@@ -1112,6 +1114,7 @@ protected:
         // keyboard focus away from the Qt widget while the Properties dialog
         // stays foreground. Do not terminate an active Walk drag on that.
         if (event->type() == QEvent::Hide ||
+            (event->type() == QEvent::Leave && alt_orbit_active_ && active_button_==Qt::NoButton) ||
             (event->type() == QEvent::FocusOut &&
              (!walkMode || active_button_==Qt::NoButton))) {
             finishKeys();
@@ -1119,6 +1122,7 @@ protected:
         }
         if (event->type() == QEvent::ShortcutOverride && walkMode) {
             auto *key=static_cast<QKeyEvent*>(event);
+            if(key->key()==Qt::Key_Alt && walkInputEligible()) {key->accept();return true;}
             if(isMovementKey(key->key()) && walkInputEligible() &&
                !(key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier))) {
                 key->accept();
@@ -1129,6 +1133,13 @@ protected:
         // receive ordinary keyboard events without intercepting them.
         if (walkMode && (event->type() == QEvent::KeyPress || event->type() == QEvent::KeyRelease)) {
             auto *key=static_cast<QKeyEvent*>(event);
+            if(key->key()==Qt::Key_Alt && walkInputEligible()) {
+                if(event->type()==QEvent::KeyRelease) {
+                    alt_orbit_active_=false;
+                    if(active_button_==Qt::NoButton)finishKeys();
+                }
+                return true;
+            }
             if(isMovementKey(key->key())) {
                 if(!walkInputEligible() ||
                    (key->modifiers() & (Qt::ControlModifier|Qt::AltModifier|Qt::MetaModifier)))
@@ -1161,6 +1172,7 @@ protected:
             const QPointF localPosition = mouse->position();
 
             if(!walkMode)finishKeys();
+            alt_orbit_active_=false;
             obsQtDisplay_->setFocus(Qt::MouseFocusReason);
             active_button_ = mouse->button();
             last_widget_position_ = localPosition;
@@ -1197,17 +1209,53 @@ protected:
             auto *mouse = static_cast<QMouseEvent *>(event);
             const bool panning = active_button_ == Qt::RightButton ||
                                  active_button_ == Qt::MiddleButton;
-            if (!panning && (!walkMode || active_button_==Qt::NoButton) && isInsideLightGizmo(mouse->globalPosition())) {
+            if (!panning && (!walkMode || active_button_==Qt::NoButton) &&
+                (isInsideLightGizmo(mouse->globalPosition()) ||
+                 (active_button_==Qt::NoButton && isInsideNavigationSwitch(mouse->globalPosition())))) {
                 // Preserve the existing gizmo/orbit interaction. A pan that
                 // began outside the gizmo owns the mouse until release, so
                 // crossing the gizmo cannot swallow part of the pan.
-                if (active_button_ != Qt::NoButton) {
-                    last_widget_position_ = mouse->position();
-                }
+                last_widget_position_ = mouse->position();
+                if(alt_orbit_active_ && active_button_==Qt::NoButton)finishKeys();
                 return true;
             }
-            if (active_button_ == Qt::NoButton)
+            // Alt moves around the centered focus point in the current Walk
+            // projection. It also works without a held mouse button, only in
+            // the focused preview, and never starts inside either overlay.
+            const bool altOrbit=walkMode && walkInputEligible() &&
+                (mouse->modifiers().testFlag(Qt::AltModifier)||physicalDown(VK_MENU)) &&
+                !physicalDown(VK_CONTROL)&&!physicalDown(VK_LWIN)&&!physicalDown(VK_RWIN) &&
+                (active_button_==Qt::LeftButton ||
+                 (active_button_==Qt::NoButton&&getPreviewImageRect().contains(mouse->position())&&
+                  !isInsideNavigationSwitch(mouse->globalPosition())));
+            if(altOrbit && !alt_orbit_active_) {
+                if(auto *settings=obs_source_get_settings(source_->source)) {
+                    const auto p=read_walk_settings(settings);
+                    obs_data_release(settings);
+                    // Model reloads and the mesh read share the graphics
+                    // context. Pick only once at the beginning of a gesture.
+                    obs_enter_graphics();
+                    alt_orbit_distance_=automatic_walk_focus(source_,p);
+                    obs_leave_graphics();
+                    alt_orbit_active_=true;
+                    last_widget_position_=mouse->position();
+                    if(!movement_timer_->isActive()) {
+                        if(active_button_==Qt::NoButton)begin_slider_edit(source_->source_name);
+                        startMovementTimer();
+                    }
+                }
+                return true; // First sample only establishes an anchor.
+            }
+            if(!altOrbit && alt_orbit_active_) {
+                alt_orbit_active_=false;
+                last_widget_position_=mouse->position();
+                if(active_button_==Qt::NoButton)finishKeys();
+                return true; // Transition back without a jump.
+            }
+            if (active_button_ == Qt::NoButton && !altOrbit) {
+                last_widget_position_=mouse->position();
                 return QObject::eventFilter(watched, event);
+            }
             // Keep orbit sensitivity in OBSQTDisplay widget pixels. The
             // model's rendered size and the source render-target resolution
             // must not change the number of degrees per mouse pixel.
@@ -1228,7 +1276,12 @@ protected:
                 obs_data_t *settings=obs_source_get_settings(source_->source);
                 if(!settings)return true;
                 auto p=read_walk_settings(settings);
-                if(active_button_==Qt::LeftButton) {
+                if(altOrbit) {
+                    p=walk_camera::orbit_focus(p,
+                        widgetDelta.x()*180.0/std::max(1,obsQtDisplay_->width()),
+                        -widgetDelta.y()*90.0/std::max(1,obsQtDisplay_->height()),
+                        alt_orbit_distance_);
+                } else if(active_button_==Qt::LeftButton) {
                     p.yaw+=widgetDelta.x()*180.0/std::max(1,obsQtDisplay_->width());
                     p.pitch-=widgetDelta.y()*90.0/std::max(1,obsQtDisplay_->height());
                     p=walk_camera::sanitized(p);
@@ -1337,6 +1390,8 @@ protected:
 
 private:
     QTimer *movement_timer_=nullptr;
+    bool alt_orbit_active_=false;
+    double alt_orbit_distance_=walk_camera::default_focus;
     std::chrono::steady_clock::time_point last_move_{};
     obs_weak_source_t *camera_ui_weak_=nullptr;
     std::shared_ptr<std::atomic<uint64_t>> camera_ui_revision_;
@@ -1356,7 +1411,7 @@ private:
     }
 
     static bool isMovementKey(int key) {
-        return key==Qt::Key_W||key==Qt::Key_A||key==Qt::Key_S||key==Qt::Key_D;
+        return key==Qt::Key_W||key==Qt::Key_A||key==Qt::Key_S||key==Qt::Key_D||key==Qt::Key_Q||key==Qt::Key_E;
     }
     static bool physicalDown(int vk) {
         return (GetAsyncKeyState(vk)&0x8000)!=0;
@@ -1371,10 +1426,11 @@ private:
             obsQtDisplay_ && obsQtDisplay_->hasFocus(),active_button_!=Qt::NoButton);
     }
     void startMovementTimer() {
-        last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(33);
+        last_move_=std::chrono::steady_clock::now()-std::chrono::milliseconds(8);
         movement_timer_->start();
     }
     void finishKeys() {
+        alt_orbit_active_=false;
         if(!movement_timer_||!movement_timer_->isActive())return;
         movement_timer_->stop();
         if(source_) { refreshCameraSliders();if(active_button_==Qt::NoButton)finish_slider_edit(source_->source_name); }
@@ -1397,20 +1453,21 @@ private:
         }
         if(!walkInputEligible()) {finishKeys();return;}
         const auto now=std::chrono::steady_clock::now();
-        const double seconds=std::clamp(std::chrono::duration<double>(now-last_move_).count(),0.0,0.10);
+        const double seconds=walk_input::step_seconds(std::chrono::duration<double>(now-last_move_).count());
         last_move_=now;
         // Poll only the controls of this focused/dragging foreground preview,
         // never other applications, and never store or log key samples.
         const bool modified=physicalDown(VK_CONTROL)||physicalDown(VK_MENU)||
             physicalDown(VK_LWIN)||physicalDown(VK_RWIN);
         const bool w=physicalDown('W'),a=physicalDown('A'),s=physicalDown('S'),d=physicalDown('D');
-        const auto keys=walk_input::directions(w,a,s,d,modified);
-        const double speed=physicalDown(VK_SHIFT)?1.0:0.20;
-        const int horizontal=keys.horizontal,forward=keys.forward;
-        if(!horizontal&&!forward) {
+        const bool q=physicalDown('Q'),e=physicalDown('E');
+        if(!physicalDown(VK_MENU))alt_orbit_active_=false;
+        const auto keys=walk_input::directions(w,a,s,d,q,e,modified);
+        const int horizontal=keys.horizontal,forward=keys.forward,vertical=keys.vertical;
+        if(!horizontal&&!forward&&!vertical) {
             // Keep polling throughout the drag, even if all keys are up.
             // Opposing keys cancel motion without ending a held-key gesture.
-            if(!walk_input::keepPolling(active_button_!=Qt::NoButton,w||a||s||d))
+            if(!walk_input::keepPolling(active_button_!=Qt::NoButton,w||a||s||d||q||e,alt_orbit_active_))
                 finishKeys();
             return;
         }
@@ -1421,8 +1478,9 @@ private:
             obs_data_release(settings);
             finishKeys();return;
         }
-        const double norm=std::max(1.0,std::hypot(static_cast<double>(horizontal),static_cast<double>(forward)));
-        const auto pose=walk_camera::move(read_walk_settings(settings),-horizontal*seconds*speed/norm,forward*seconds*speed/norm,0.0);
+        const double speed=walk_input::speed(obs_data_get_double(settings,"walk_speed"),physicalDown(VK_SHIFT));
+        const double norm=walk_input::direction_norm(keys);
+        const auto pose=walk_camera::move(read_walk_settings(settings),-horizontal*seconds*speed/norm,forward*seconds*speed/norm,vertical*seconds*speed/norm);
         write_walk_settings(settings,pose);
         obs_source_update(source_->source,settings);
         obs_data_release(settings);
@@ -4824,7 +4882,7 @@ obs_properties_t *source_properties(void *opaque)
     obs_property_list_add_int(nav,"Orbit (original)",0);
     obs_property_list_add_int(nav,"Walk (first person)",1);
     obs_property_set_modified_callback(nav,navigation_mode_changed);
-    obs_property_set_long_description(nav,"Walk: click preview to focus. WASD moves relative to view; Shift restores full walking speed; left drag looks around; right/middle drag moves sideways and up/down at fine speed (hold Shift for fast movement); wheel moves forward/back. Orbit uses mouse and sliders.");
+    obs_property_set_long_description(nav,"Walk: click preview to focus. WASD moves relative to view, Q/E lowers/raises the camera, Shift accelerates. Left drag looks around; Alt + mouse movement temporarily orbits the centered subject without changing mode; right/middle drag pans; wheel moves forward/back. Orbit uses mouse and sliders.");
     auto *orbit=obs_properties_create();
     obs_properties_add_float_slider(orbit, "camera_zoom", "Zoom", 0.10, 5.0, 0.01);
     obs_properties_add_float_slider(orbit,"camera_fov","Field of View (Orbit, °)",20.0,100.0,0.1);
@@ -4840,10 +4898,12 @@ obs_properties_t *source_properties(void *opaque)
     obs_property_set_long_description(walk_zoom,"Move the camera closer to or farther from the centered subject at a fixed lens angle, with the same zoom-distance relationship as Orbit. Default: 1.0.");
     auto *walk_fov=obs_properties_add_float_slider(walking,"walk_fov","Field of View (Walk, °)",20.0,110.0,0.1);
     obs_property_set_long_description(walk_fov,"Change perspective while retaining framing of the automatically chosen centered subject. Lens angle and actual camera distance change together. Default: 60 degrees.");
+    auto *walk_speed=obs_properties_add_float_slider(walking,"walk_speed","Walk Speed",walk_input::min_speed,walk_input::max_speed,0.001);
+    obs_property_set_long_description(walk_speed,"Keyboard travel speed in model units per second. Default 0.025; Shift accelerates up to 8x. Useful for large panorama models.");
     // FOV reference is picked at the center automatically and kept internal.
-    obs_properties_add_float_slider(walking,"walk_x","Walk X",-30.0,30.0,0.01);
-    obs_properties_add_float_slider(walking,"walk_y","Walk Y (height)",-30.0,30.0,0.01);
-    obs_properties_add_float_slider(walking,"walk_z","Walk Z",-30.0,30.0,0.01);
+    obs_properties_add_float_slider(walking,"walk_x","Walk X",-30.0,30.0,0.001);
+    obs_properties_add_float_slider(walking,"walk_y","Walk Y (height)",-30.0,30.0,0.001);
+    obs_properties_add_float_slider(walking,"walk_z","Walk Z",-30.0,30.0,0.001);
     obs_properties_add_float_slider(walking,"walk_yaw","Walk Yaw (°)",-180.0,180.0,0.1);
     obs_properties_add_float_slider(walking,"walk_pitch","Walk Pitch (°)",-89.0,89.0,0.1);
     auto *walk_props=obs_properties_add_group(camera,"walk_camera_controls","Walk Camera",OBS_GROUP_NORMAL,walking);
@@ -5016,6 +5076,7 @@ void source_defaults(obs_data_t *settings)
     obs_data_set_default_double(settings, "camera_pan_x", 0.0);
     obs_data_set_default_double(settings, "camera_pan_y", 0.0);
     obs_data_set_default_int(settings,"navigation_mode",0);
+    obs_data_set_default_double(settings,"walk_speed",walk_input::default_speed);
     obs_data_set_default_double(settings,"walk_x",0.0);
     obs_data_set_default_double(settings,"walk_y",0.0);
     obs_data_set_default_double(settings,"walk_z",-3.0);

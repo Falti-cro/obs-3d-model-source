@@ -24,7 +24,7 @@ jobs:
       - name: Set prototype version
         shell: pwsh
         run: |
-          "PLUGIN_BUILD_VERSION=0.4.11" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "PLUGIN_BUILD_VERSION=0.4.12" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       # Reuse the exact existing OBS 28.1.2 SDK. Never download or rebuild
       # OBS itself during a plugin iteration: fail immediately on cache miss.

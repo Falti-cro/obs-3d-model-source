@@ -10,6 +10,27 @@ int main() {
  Pose p; p.position={{0,0,0}};
  auto f=move(p,0,1,0);check(near(f.position[2],1),"Forward +Z");
  auto r=move(p,1,0,0);check(near(r.position[0],1),"Strafe +X");
+ // Independent Q/E height, even while looking up and sideways.
+ Pose high=p;high.yaw=71;high.pitch=44;
+ auto raised=move(high,0,0,.001),lowered=move(high,0,0,-.001);
+ check(near(raised.position[1],.001)&&near(lowered.position[1],-.001)&&
+       near(raised.position[0],high.position[0])&&near(raised.position[2],high.position[2])&&
+       near(raised.yaw,high.yaw)&&near(raised.pitch,high.pitch),"Q/E world-height only");
+ // Alt orbit has a stationary center and untouched lens. Press/release
+ // itself never changes the pose; repeated gestures hold the same pivot.
+ Pose orbit=high;orbit.position={{.1,.2,-.4}};orbit.fov=30;orbit.zoom=2;
+ constexpr double radius=.32;
+ const auto initial=sightline(orbit);
+ const std::array<double,3> pivot{{orbit.position[0]+radius*initial[0],
+       orbit.position[1]+radius*initial[1],orbit.position[2]+radius*initial[2]}};
+ auto zero=orbit_focus(orbit,0,0,radius);
+ check(same_viewpoint(zero,orbit),"Alt start causes no camera jump");
+ for(int n=0;n<100;n++)orbit=orbit_focus(orbit,2.1,-.4,radius);
+ const auto direction=sightline(orbit);
+ for(int i=0;i<3;i++)check(near(orbit.position[i]+radius*direction[i],pivot[i]),"Fixed orbit pivot");
+ check(near(orbit.fov,30)&&near(orbit.zoom,2)&&near(orbit.focus,radius),"Orbit preserves lens and radius");
+ Pose edge;edge.position={{29.99,0,0}};edge.yaw=0;
+ check(same_viewpoint(edge,orbit_focus(edge,-45,0,1)),"Orbit does not jump beyond bounds");
  p.yaw=90; f=move(p,0,1,0);r=move(p,1,0,0);
  check(near(f.position[0],1)&&near(f.position[2],0),"Forward relative to yaw");
  check(near(r.position[2],-1)&&near(r.position[0],0),"Strafe relative to yaw");

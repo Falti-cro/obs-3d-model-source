@@ -30,7 +30,16 @@ assert "walk_input::keepPolling(active_button_!=Qt::NoButton" in plugin
 key_tick=plugin.split("    void moveCameraKeys() {",1)[1].split("    bool isInsideLightGizmo",1)[0]
 assert "source_->navigation_mode!=1" in key_tick
 assert 'obs_data_get_int(settings,"navigation_mode")!=1' in key_tick
-assert "const double speed=physicalDown(VK_SHIFT)?1.0:0.20;" in key_tick
+assert 'walk_input::speed(obs_data_get_double(settings,"walk_speed"),physicalDown(VK_SHIFT))' in key_tick
+assert "walk_input::step_seconds" in key_tick
+assert "const bool q=physicalDown('Q'),e=physicalDown('E')" in key_tick
+assert "vertical*seconds*speed/norm" in key_tick
+assert "walk_camera::orbit_focus(p," in plugin
+assert "alt_orbit_distance_=automatic_walk_focus(source_,p)" in plugin
+assert "setMouseTracking(true)" in plugin
+assert "movement_timer_->setInterval(16)" in plugin
+assert 'obs_data_set_default_double(settings,"walk_speed",walk_input::default_speed)' in plugin
+assert 'Qt::Key_Q||key==Qt::Key_E' in plugin
 assert "camera_zoom" not in key_tick and "camera_pan_x" not in key_tick
 assert "movement_keys_" not in plugin
 selector=plugin.split("class NavigationModeOverlay final",1)[1].split("// Handles camera gestures",1)[0]

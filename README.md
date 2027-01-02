@@ -49,7 +49,7 @@ Export self-contained, uncompressed GLB with PNG/JPEG images. Animation, skeleta
 
 ## Camera controls
 
-In **Orbit**, use the original mouse controls and sliders. In **Walk**, click the preview, hold WASD for precise movement (0.20 model units/s; Shift increases to 1.0), left-drag to look, right/middle-drag to strafe or raise/lower, and use the mouse wheel to dolly. WASD and mouse input can be used simultaneously. Shift also restores the faster drag movement. Walk has no collision detection.
+In **Orbit**, use the original mouse controls and sliders. In **Walk**, click the preview, hold WASD for movement (default 0.025 model units/s, adjustable with Walk Speed), Q/E to lower/raise the camera, or Shift to accelerate up to 8x. Left-drag looks around, right/middle-drag strafes or raises/lowers, and the wheel dollies. Hold Alt and move the mouse (or Alt + left-drag) to temporarily orbit the centered subject without switching the Walk projection or jumping to a stored Orbit pose. Release Alt to continue Walk from the new viewpoint. WASD and mouse input can be used simultaneously except during Alt orbit. Walk has no collision detection.
 
 Walk Zoom moves the camera at a fixed lens angle, while Field of View changes perspective and camera distance together around an automatically estimated reference point. Separate Orbit and Walk FOV values are retained. The preview's navigation switch and editing overlays are not part of the rendered output.
 
